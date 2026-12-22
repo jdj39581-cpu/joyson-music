@@ -170,9 +170,15 @@ export default function AccountModal({
                 )}
                 <div className="min-w-0">
                   <p className="text-sm font-bold text-white truncate">{user.name}</p>
-                  <p className="text-xs text-slate-400 truncate">{user.email}</p>
+                  <p className="text-xs text-slate-400 truncate">{user.email || user.phone || ""}</p>
                   <span className="inline-block mt-1 text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-400/30 font-bold uppercase">
-                    {user.authProvider === "google" ? "Google Sign-In" : "Email Account"}
+                    {user.authProvider === "google"
+                      ? "Google Sign-In"
+                      : user.authProvider === "local+google"
+                        ? "Email + Google"
+                        : user.authProvider === "phone"
+                          ? "Phone Account"
+                          : "Email Account"}
                   </span>
                 </div>
               </div>
@@ -254,8 +260,10 @@ export default function AccountModal({
                     <button
                       type="button"
                       onClick={() => {
-                        const targetRedirect = typeof window !== "undefined" ? `${window.location.origin}/api/spotify/callback` : "";
-                        window.location.href = `/api/spotify/login?redirect_uri=${encodeURIComponent(targetRedirect)}`;
+                        const isLocal = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+                        window.location.href = isLocal
+                          ? `/api/spotify/login?redirect_uri=${encodeURIComponent(`${window.location.origin}/api/spotify/callback`)}`
+                          : "/api/spotify/login";
                       }}
                       className="px-4 py-2 rounded-full bg-[#1ed760] hover:bg-[#1fdf64] text-black font-extrabold text-xs transition-all"
                     >

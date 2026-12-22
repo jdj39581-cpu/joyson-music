@@ -138,15 +138,29 @@ function getBaseUrl(req) {
   return `${protocol}://${host || 'joyson-music.onrender.com'}`;
 }
 
+function isLoopbackUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return false;
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(urlStr.trim());
+}
+
 function resolveSpotifyRedirectUri(req) {
   const baseUrl = getBaseUrl(req);
-  const isLocal = baseUrl.includes('localhost') || baseUrl.includes('127.0.0.1');
-  if (!isLocal && process.env.SPOTIFY_REDIRECT_URI?.trim()) {
-    return process.env.SPOTIFY_REDIRECT_URI.trim();
+  const isLocal = isLoopbackUrl(baseUrl);
+  const envUri = process.env.SPOTIFY_REDIRECT_URI?.trim() || '';
+
+  if (!isLocal) {
+    if (envUri && !isLoopbackUrl(envUri)) {
+      return envUri;
+    }
+    if (envUri && isLoopbackUrl(envUri)) {
+      console.warn(`Ignoring loopback SPOTIFY_REDIRECT_URI (${envUri}) on non-local host (${baseUrl}).`);
+    }
+    return `${baseUrl}/api/spotify/callback`;
   }
+
   if (req?.query?.redirect_uri && typeof req.query.redirect_uri === 'string') {
     const candidate = req.query.redirect_uri.trim();
-    if (candidate.startsWith(baseUrl) || candidate.startsWith('http://localhost:') || candidate.startsWith('http://127.0.0.1:')) {
+    if (isLoopbackUrl(candidate)) {
       return candidate;
     }
   }
@@ -154,10 +168,21 @@ function resolveSpotifyRedirectUri(req) {
 }
 
 function resolveGoogleRedirectUri(req) {
-  if (process.env.GOOGLE_REDIRECT_URI && !getBaseUrl(req).includes('localhost') && !getBaseUrl(req).includes('127.0.0.1')) {
-    return process.env.GOOGLE_REDIRECT_URI.trim();
+  const baseUrl = getBaseUrl(req);
+  const isLocal = isLoopbackUrl(baseUrl);
+  const envUri = process.env.GOOGLE_REDIRECT_URI?.trim() || '';
+
+  if (!isLocal) {
+    if (envUri && !isLoopbackUrl(envUri)) {
+      return envUri;
+    }
+    if (envUri && isLoopbackUrl(envUri)) {
+      console.warn(`Ignoring loopback GOOGLE_REDIRECT_URI (${envUri}) on non-local host (${baseUrl}).`);
+    }
+    return `${baseUrl}/api/auth/google/callback`;
   }
-  return `${getBaseUrl(req)}/api/auth/google/callback`;
+
+  return `${baseUrl}/api/auth/google/callback`;
 }
 
 /**
@@ -358,8 +383,9 @@ app.get('/api/auth/google/config', (req, res) => {
 });
 
 app.get('/api/auth/google/login', (req, res) => {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  if (!clientId || !process.env.GOOGLE_CLIENT_SECRET) {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
     const returnUrl = getBaseUrl(req);
     return res.redirect(`${returnUrl}/?google_error=${encodeURIComponent('Google OAuth requires GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in server .env.')}`);
   }
@@ -501,7 +527,7 @@ app.post('/api/auth/google', async (req, res) => {
     });
   } catch (err) {
     console.error('Google ID token verification error:', err.response?.data || err.message);
-    const status = err.response ? 401 : (err.message?.includes('verified') ? 401 : 500);
+    const status = err.statusCode || (err.response ? 401 : (err.message?.includes('verified') ? 401 : 500));
     res.status(status).json({ error: err.message || 'Invalid or expired Google credential.' });
   }
 });
@@ -690,7 +716,10 @@ function formatSpotifyOAuthError(err, stage, redirectUri) {
     return 'Invalid Spotify Client ID or Client Secret. Check SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in server environment.';
   }
   if (status === 403 || lower.includes('not registered') || lower.includes('developer dashboard')) {
-    return 'Spotify blocked access (403): In Spotify Developer Dashboard -> Settings -> User Management, add this Spotify account email while the app is in Development Mode.';
+    if (lower.includes('premium')) {
+      return `Spotify blocked access (403: ${rawDesc}). In Spotify Development Mode, the app owner must have an active Spotify Premium subscription.`;
+    }
+    return `Spotify blocked access (403: ${rawDesc}). In Spotify Developer Dashboard -> Settings -> User Management, add this Spotify account email while the app is in Development Mode.`;
   }
   if (stage === 'token_exchange') {
     return `Spotify token exchange failed (${status || 'network'}): ${rawDesc}`;
@@ -735,8 +764,14 @@ const handleSpotifyCallbackRoute = async (req, res) => {
     stage = 'fetch_profile';
     const profile = await getUserSpotifyProfile(tokenData.access_token);
 
-    // Determine target user/guest context from session cookie or state fallback, and re-issue cookie
+    // Determine target user/guest context and prevent cross-account session hijacking mid-OAuth
     const currentCtx = getSessionContext(req, res, false);
+    if (savedState.userId && currentCtx.user && currentCtx.user.id !== savedState.userId) {
+      const mismatchErr = new Error('Your AuraBeat account changed during Spotify authorization. Please try connecting Spotify again.');
+      mismatchErr.statusCode = 409;
+      mismatchErr.code = 'AURABEAT_SESSION_MISMATCH';
+      throw mismatchErr;
+    }
     const resolvedUser = currentCtx.user || (savedState.userId ? findUserById(savedState.userId) : null);
     let resolvedGuestId = currentCtx.guestId || savedState.guestId || null;
 

@@ -93,6 +93,7 @@ test('Google Auth, Separate Spotify Account Linking, Encryption, & Playlists Int
     followers: { total: 14 }
   };
   let triggerExpiredOnce = true;
+  let mockSpotify403 = null;
 
   axios.defaults.adapter = async (config) => {
     const url = config.params
@@ -111,7 +112,7 @@ test('Google Auth, Separate Spotify Account Linking, Encryption, & Playlists Int
           aud: process.env.GOOGLE_CLIENT_ID,
           sub: gProfile.sub,
           email: gProfile.email,
-          email_verified: 'true',
+          email_verified: String(Boolean(gProfile.email_verified)),
           name: gProfile.name,
           picture: gProfile.picture
         },
@@ -146,6 +147,11 @@ test('Google Auth, Separate Spotify Account Linking, Encryption, & Playlists Int
       };
     }
     if (url === 'https://api.spotify.com/v1/me') {
+      if (mockSpotify403) {
+        const err = new Error('Request failed with status code 403');
+        err.response = { status: 403, data: mockSpotify403 };
+        throw err;
+      }
       return { data: spProfile, status: 200, statusText: 'OK', headers: {}, config };
     }
     if (url.startsWith('https://api.spotify.com/v1/me/playlists') && config.method === 'get') {
@@ -348,6 +354,66 @@ test('Google Auth, Separate Spotify Account Linking, Encryption, & Playlists Int
   assert.equal(linkOk.status, 200);
   assert.equal(linkOk.json.user.authProvider, 'local+google');
 
+  // 9b. Production loopback env var safeguard & untrusted query param rejection
+  const origGRedir = process.env.GOOGLE_REDIRECT_URI;
+  process.env.GOOGLE_REDIRECT_URI = 'http://127.0.0.1:4000/api/auth/google/callback';
+  const prodGCfg = await req(baseUrl, '/api/auth/google/config', {
+    headers: { host: 'joyson-music.onrender.com', 'x-forwarded-proto': 'https', referer: 'https://joyson-music.onrender.com/' }
+  });
+  assert.equal(prodGCfg.json.redirectUri, 'https://joyson-music.onrender.com/api/auth/google/callback');
+  if (origGRedir === undefined) delete process.env.GOOGLE_REDIRECT_URI;
+  else process.env.GOOGLE_REDIRECT_URI = origGRedir;
+
+  const untrustedSpLogin = await req(baseUrl, '/api/spotify/login?redirect_uri=https://evil.example/cb', {
+    headers: { host: 'joyson-music.onrender.com', 'x-forwarded-proto': 'https', referer: 'https://joyson-music.onrender.com/' }
+  });
+  assert.equal(
+    new URL(untrustedSpLogin.headers.get('location')).searchParams.get('redirect_uri'),
+    'https://joyson-music.onrender.com/api/spotify/callback'
+  );
+
+  // 9c. Missing / unverified Google email & invalid OAuth state rejected safely
+  gProfile = { sub: 'google_sub_noemail', email: '', email_verified: false, name: 'No Email', picture: '' };
+  const missingEmailRes = await req(baseUrl, '/api/auth/google', { method: 'POST', body: { credential: 'no_email_tok' } });
+  assert.equal(missingEmailRes.status, 401);
+  gProfile = { sub: 'google_sub_unverified', email: 'unverified@gmail.com', email_verified: false, name: 'Unverified', picture: '' };
+  const unverifiedRes = await req(baseUrl, '/api/auth/google', { method: 'POST', body: { credential: 'unverified_tok' } });
+  assert.equal(unverifiedRes.status, 401);
+  const badStateCb = await req(baseUrl, '/api/auth/google/callback?code=fake&state=invalid_state');
+  assert.ok(badStateCb.headers.get('location').includes('google_error='));
+
+  // 9d. Phone-only account signup & login preserved alongside Google Sign-In
+  const phoneSignup = await req(baseUrl, '/api/auth/signup', {
+    method: 'POST',
+    body: { name: 'Phone Listener', phone: '+91 90000 12345', password: 'PhonePassword1' }
+  });
+  assert.equal(phoneSignup.status, 201);
+  assert.equal(phoneSignup.json.user.authProvider, 'phone');
+  const phoneLogin = await req(baseUrl, '/api/auth/login', {
+    method: 'POST',
+    body: { identifier: '+919000012345', password: 'PhonePassword1' }
+  });
+  assert.equal(phoneLogin.status, 200);
+
+  // 9e. Spotify 403 preserves exact Spotify error reason & never breaks Google session
+  mockSpotify403 = 'User not registered in the Developer Dashboard';
+  const sp403Login = await req(baseUrl, `/api/spotify/login?redirect_uri=${encodeURIComponent(baseUrl + '/api/spotify/callback')}`, { cookie: authCookie });
+  const sp403State = new URL(sp403Login.headers.get('location')).searchParams.get('state');
+  const sp403Cb = await req(baseUrl, `/api/spotify/callback?code=sp_403&state=${encodeURIComponent(sp403State)}`, { cookie: authCookie });
+  const sp403Loc = decodeURIComponent(sp403Cb.headers.get('location'));
+  assert.ok(sp403Loc.includes('403') && sp403Loc.includes('User not registered in the Developer Dashboard'));
+  assert.ok(!sp403Loc.includes('google_error='));
+  const meStillGoogle = await req(baseUrl, '/api/auth/me', { cookie: authCookie });
+  assert.equal(meStillGoogle.json.authenticated, true);
+  assert.equal(meStillGoogle.json.user.id, userId);
+
+  // 9f. Mid-OAuth AuraBeat session switch rejected safely
+  mockSpotify403 = null;
+  const spSwitchLogin = await req(baseUrl, `/api/spotify/login?redirect_uri=${encodeURIComponent(baseUrl + '/api/spotify/callback')}`, { cookie: authCookie });
+  const spSwitchState = new URL(spSwitchLogin.headers.get('location')).searchParams.get('state');
+  const spSwitchCb = await req(baseUrl, `/api/spotify/callback?code=sp_sw&state=${encodeURIComponent(spSwitchState)}`, { cookie: cookie2 });
+  assert.ok(decodeURIComponent(spSwitchCb.headers.get('location')).includes('AuraBeat account changed'));
+
   // 10. Production build exists and contains zero secrets
   const distHtml = path.join(PROJECT_DIR, 'client', 'dist', 'index.html');
   assert.ok(fs.existsSync(distHtml), 'Built client/dist/index.html must exist');
@@ -362,10 +428,10 @@ test('Google Auth, Separate Spotify Account Linking, Encryption, & Playlists Int
   const chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
   if (process.platform === 'win32' && fs.existsSync(chromePath)) {
     const { spawn } = require('node:child_process');
-    const domOut = await new Promise((resolve) => {
+    const checkViewport = (size) => new Promise((resolve) => {
       const proc = spawn(chromePath, [
         '--headless=new', '--disable-gpu', '--no-sandbox',
-        '--window-size=1440,900', '--virtual-time-budget=5000',
+        `--window-size=${size}`, '--virtual-time-budget=5000',
         '--dump-dom', baseUrl
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
       let stdout = '';
@@ -373,9 +439,14 @@ test('Google Auth, Separate Spotify Account Linking, Encryption, & Playlists Int
       proc.stdout.on('data', d => { stdout += d.toString(); });
       proc.on('close', status => { clearTimeout(timer); resolve({ status, stdout }); });
     });
-    assert.equal(domOut.status, 0);
-    assert.ok(domOut.stdout.includes('AuraBeat') && domOut.stdout.includes('Connect Spotify'));
-    assert.ok(!domOut.stdout.includes('AuraBeat Encountered an Error'));
-    assert.ok(!domOut.stdout.includes('No Spotify account found'));
+    const domDesk = await checkViewport('1440,900');
+    assert.equal(domDesk.status, 0);
+    assert.ok(domDesk.stdout.includes('AuraBeat') && domDesk.stdout.includes('Connect Spotify'));
+    assert.ok(!domDesk.stdout.includes('AuraBeat Encountered an Error'));
+    assert.ok(!domDesk.stdout.includes('No Spotify account found'));
+    const domMob = await checkViewport('390,844');
+    assert.equal(domMob.status, 0);
+    assert.ok(domMob.stdout.includes('AuraBeat'));
+    assert.ok(!domMob.stdout.includes('AuraBeat Encountered an Error'));
   }
 });

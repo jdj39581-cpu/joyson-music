@@ -931,8 +931,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      const targetRedirect = typeof window !== "undefined" ? `${window.location.origin}/api/spotify/callback` : "";
-                      window.location.href = `/api/spotify/login?redirect_uri=${encodeURIComponent(targetRedirect)}`;
+                      const isLocal = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+                      window.location.href = isLocal
+                        ? `/api/spotify/login?redirect_uri=${encodeURIComponent(`${window.location.origin}/api/spotify/callback`)}`
+                        : "/api/spotify/login";
                     }}
                     className="w-full py-2.5 px-4 bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 text-slate-950 font-extrabold rounded-full text-xs flex items-center justify-center gap-2 shadow-lg hover:scale-[1.01] active:scale-95 transition-all"
                   >

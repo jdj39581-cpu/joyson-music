@@ -304,10 +304,14 @@ function resolveGoogleAuth({ googleSub, email, emailVerified = false, name, avat
   const isVerified = emailVerified === true || emailVerified === 'true';
 
   if (!normSub || !normEmail) {
-    throw new Error('Google profile is missing required subject ID or email.');
+    const err = new Error('Google profile is missing required subject ID or verified email.');
+    err.statusCode = 401;
+    throw err;
   }
   if (!isVerified) {
-    throw new Error('Your Google account email must be verified before signing in.');
+    const err = new Error('Your Google account email must be verified before signing in.');
+    err.statusCode = 401;
+    throw err;
   }
 
   // 1. Existing Google account matched by immutable Google subject ID
