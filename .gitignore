@@ -2,9 +2,16 @@ node_modules/
 client/node_modules/
 server/node_modules/
 .env
+.env.*
+!.env.example
 .DS_Store
 dist/
 client/dist/
 build/
 .user_uploaded/
 Download/
+server/data/
+*.local
+*.pem
+*.key
+store.json

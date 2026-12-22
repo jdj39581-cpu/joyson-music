@@ -5,6 +5,90 @@ require('dotenv').config();
 let cachedToken = null;
 let tokenExpiresAt = 0;
 
+const SPOTIFY_SCOPES = [
+  'user-read-private',
+  'user-read-email',
+  'playlist-read-private',
+  'playlist-read-collaborative',
+  'user-library-read',
+  'user-library-modify',
+  'streaming',
+  'user-read-playback-state',
+  'user-modify-playback-state',
+  'user-read-currently-playing',
+  'playlist-modify-public',
+  'playlist-modify-private'
+].join(' ');
+
+function formatDurationMs(durationMs) {
+  if (!durationMs || isNaN(durationMs) || durationMs <= 0) return '3:30';
+  const mins = Math.floor(durationMs / 60000);
+  const secs = Math.floor((durationMs % 60000) / 1000);
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+function mapSpotifyTrackObject(t, fallbackArtwork, fallbackAlbumName = 'Spotify') {
+  if (!t || !t.name) return null;
+  const durationMs = t.duration_ms || 0;
+  const artistNames = (t.artists || []).map(a => a.name).filter(Boolean).join(', ') || 'Unknown Artist';
+  const artwork = t.album?.images?.[0]?.url || fallbackArtwork || 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600';
+  const isLocal = Boolean(t.is_local);
+  const isPlayable = t.is_playable !== false && !isLocal && Boolean(t.id);
+  const trackUri = t.uri || (t.id ? `spotify:track:${t.id}` : null);
+
+  return {
+    id: t.id || null,
+    uri: trackUri,
+    spotifyUri: trackUri,
+    title: t.name,
+    artist: artistNames,
+    album: t.album?.name || fallbackAlbumName,
+    duration: formatDurationMs(durationMs),
+    durationMs: durationMs || 210000,
+    durationSeconds: durationMs ? Math.round(durationMs / 1000) : 210,
+    streamCount: isLocal ? 'Local File' : 'Spotify Official',
+    popularity: t.popularity || 85,
+    reason: isLocal ? 'Local Spotify File' : 'Official Spotify Track',
+    artworkUrl: artwork,
+    previewUrl: t.preview_url || null,
+    spotifyUrl: t.external_urls?.spotify || (t.id ? `https://open.spotify.com/track/${t.id}` : null),
+    youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(t.name + ' ' + artistNames)}`,
+    candidateVideoIds: [],
+    youtubeVideoId: null,
+    isSpotify: true,
+    isLocal,
+    isPlayable,
+    unavailable: !isPlayable,
+    explicit: Boolean(t.explicit),
+    restrictionReason: t.restrictions?.reason || null
+  };
+}
+
+/**
+ * Execute an authenticated Spotify Web API request while respecting 429 Retry-After headers
+ */
+async function spotifyApiRequest(config, retries = 1) {
+  try {
+    return await axios(config);
+  } catch (err) {
+    const status = err.response?.status;
+    if (status === 429) {
+      const retryHeader = err.response?.headers?.['retry-after'];
+      const retrySec = Number(retryHeader) || 3;
+      if (retries > 0 && retrySec > 0 && retrySec <= 5) {
+        await new Promise(resolve => setTimeout(resolve, retrySec * 1000));
+        return spotifyApiRequest(config, retries - 1);
+      }
+      const rateErr = new Error(`Spotify rate limit reached. Please retry after ${retrySec}s.`);
+      rateErr.statusCode = 429;
+      rateErr.retryAfter = retrySec;
+      rateErr.code = 'SPOTIFY_RATE_LIMITED';
+      throw rateErr;
+    }
+    throw err;
+  }
+}
+
 /**
  * Obtain or return cached Spotify client credentials access token.
  */
@@ -45,18 +129,14 @@ async function getAccessToken() {
   }
 }
 
-// Cache resolved Spotify playlists in memory for instant (<2ms) reload
 const spotifyPlaylistCache = new Map();
 
 /**
- * Import ANY Spotify Playlist by URL, URI or ID
- * Extracts 100% of the actual tracks present in the Spotify playlist,
- * and resolves genuine 600x600 high-definition album artwork DP for every track.
+ * Public embed extractor fallback for public Spotify playlist URLs when unauthenticated
  */
 async function importSpotifyPlaylist(playlistIdOrUrl) {
   let playlistId = (playlistIdOrUrl || '').trim();
 
-  // Support shortened spotify.link or spoti.fi URLs
   if (playlistId.includes('spotify.link') || playlistId.includes('spoti.fi')) {
     try {
       const redirectRes = await axios.head(playlistId, { maxRedirects: 5, timeout: 5000 });
@@ -93,22 +173,19 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
   const data = JSON.parse(after.slice(0, end));
   const entity = data.props?.pageProps?.state?.data?.entity;
 
-  if (!entity) throw new Error('Could not parse Spotify playlist');
+  if (!entity) throw new Error('Could not parse Spotify playlist (ensure it is Public)');
 
-  // Extract highest resolution 640x640 playlist cover art from Spotify CDN
   const images = entity.visualIdentity?.image || [];
-  const coverImage = images.length > 0 
-    ? (images[images.length - 1]?.url || images[0]?.url) 
+  const coverImage = images.length > 0
+    ? (images[images.length - 1]?.url || images[0]?.url)
     : 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600';
 
   const rawTrackList = entity.trackList || [];
-
-  // Fast artwork resolution: default to high-res playlist coverImage, and concurrently resolve top tracks
   const resolvedArtworks = new Array(rawTrackList.length).fill(coverImage);
   const topTracks = rawTrackList.slice(0, 15);
 
   await Promise.allSettled(
-    topTracks.map(async (t, idx) => {
+    topTracks.map(async (t, i) => {
       try {
         const cleanTitle = (t.title || '').split('(')[0].split('-')[0].trim();
         const cleanArtist = (t.subtitle || '').split(',')[0].split('&')[0].trim();
@@ -119,7 +196,7 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
         );
         const item = itunesRes.data?.results?.[0];
         if (item && item.artworkUrl100) {
-          resolvedArtworks[idx] = item.artworkUrl100
+          resolvedArtworks[i] = item.artworkUrl100
             .replace('100x100bb.jpg', '600x600bb.jpg')
             .replace('100x100bb', '600x600bb');
         }
@@ -127,32 +204,37 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
     })
   );
 
-  // Map only the exact tracks present in the Spotify playlist in their original sequence
-  const tracks = rawTrackList.map((t, idx) => {
+  const tracks = rawTrackList.map((t, i) => {
     const durationMs = t.duration || 0;
-    const mins = Math.floor(durationMs / 60000);
-    const secs = Math.floor((durationMs % 60000) / 1000);
-    const durationFormatted = durationMs > 0 ? `${mins}:${secs < 10 ? '0' : ''}${secs}` : '3:30';
-
+    const trackId = t.uri ? t.uri.replace('spotify:track:', '') : '';
+    const uri = t.uri || (trackId ? `spotify:track:${trackId}` : null);
     return {
+      id: trackId || null,
+      uri,
+      spotifyUri: uri,
       title: t.title,
       artist: t.subtitle,
       album: entity.name || 'Spotify Playlist',
-      duration: durationFormatted,
+      duration: formatDurationMs(durationMs),
+      durationMs: durationMs || 210000,
+      durationSeconds: durationMs ? Math.round(durationMs / 1000) : 210,
       streamCount: 'Spotify Official',
-      popularity: 98 - (idx % 20),
+      popularity: 98 - (i % 20),
       reason: 'Official Spotify Track',
-      artworkUrl: resolvedArtworks[idx] || coverImage,
+      artworkUrl: resolvedArtworks[i] || coverImage,
       previewUrl: t.audioPreview?.url || null,
-      spotifyUrl: `https://open.spotify.com/track/${t.uri ? t.uri.replace('spotify:track:', '') : ''}`,
+      spotifyUrl: `https://open.spotify.com/track/${trackId}`,
       youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(t.title + ' ' + t.subtitle)}`,
       candidateVideoIds: [],
-      youtubeVideoId: null
+      youtubeVideoId: null,
+      isSpotify: true,
+      isPlayable: t.isPlayable !== false
     };
   });
 
   const playlistResult = {
     id: `spotify_${playlistId}`,
+    spotifyPlaylistId: playlistId,
     title: entity.name,
     description: entity.description || 'Official Spotify Playlist',
     emoji: '🟢',
@@ -167,40 +249,92 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
 }
 
 /**
- * Generate Spotify OAuth Authorization URL
+ * Generate Spotify OAuth 2.0 Authorization URL
+ * Uses Confidential Code Flow when client secret exists on server, or PKCE if configured without secret.
  */
-function getSpotifyAuthUrl(redirectUri, state = 'spotify_auth') {
-  const clientId = process.env.SPOTIFY_CLIENT_ID;
-  const scopes = [
-    'user-read-private',
-    'user-read-email',
-    'playlist-read-private',
-    'playlist-read-collaborative',
-    'user-library-read'
-  ].join(' ');
+function getSpotifyAuthUrl(redirectUri, state, codeChallenge = null) {
+  const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
+  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET?.trim();
+  if (!clientId) {
+    throw new Error('SPOTIFY_CLIENT_ID is not configured on the server');
+  }
+  const params = new URLSearchParams({
+    client_id: clientId,
+    response_type: 'code',
+    redirect_uri: redirectUri,
+    scope: SPOTIFY_SCOPES,
+    state,
+    show_dialog: 'true'
+  });
 
-  return `https://accounts.spotify.com/authorize?client_id=${clientId}&response_type=code&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent(scopes)}&state=${encodeURIComponent(state)}&show_dialog=true`;
+  if (codeChallenge && !clientSecret) {
+    params.set('code_challenge_method', 'S256');
+    params.set('code_challenge', codeChallenge);
+  }
+
+  return `https://accounts.spotify.com/authorize?${params.toString()}`;
 }
 
 /**
- * Exchange Authorization Code for User Access Token
+ * Exchange Authorization Code for User Access + Refresh Tokens
  */
-async function handleSpotifyCallback(code, redirectUri) {
+async function handleSpotifyCallback(code, redirectUri, codeVerifier = null) {
+  const clientId = process.env.SPOTIFY_CLIENT_ID?.trim();
+  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET?.trim();
+  if (!clientId) {
+    throw new Error('SPOTIFY_CLIENT_ID is missing in server environment.');
+  }
+
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: redirectUri
+  });
+
+  const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+
+  if (clientSecret) {
+    const authString = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+    headers.Authorization = `Basic ${authString}`;
+  } else if (codeVerifier) {
+    body.set('client_id', clientId);
+    body.set('code_verifier', codeVerifier);
+  } else {
+    throw new Error('SPOTIFY_CLIENT_SECRET is missing and no PKCE code verifier is present.');
+  }
+
+  const res = await axios.post('https://accounts.spotify.com/api/token', body.toString(), {
+    headers,
+    timeout: 8000
+  });
+
+  return res.data;
+}
+
+/**
+ * Refresh User Access Token using Refresh Token
+ */
+async function refreshUserAccessToken(refreshToken) {
+  if (!refreshToken) throw new Error('Missing Spotify refresh token');
   const clientId = process.env.SPOTIFY_CLIENT_ID;
   const clientSecret = process.env.SPOTIFY_CLIENT_SECRET;
 
-  const authString = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-  const res = await axios.post(
-    'https://accounts.spotify.com/api/token',
-    `grant_type=authorization_code&code=${encodeURIComponent(code)}&redirect_uri=${encodeURIComponent(redirectUri)}`,
-    {
-      headers: {
-        Authorization: `Basic ${authString}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      timeout: 6000,
-    }
-  );
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken
+  });
+  const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+
+  if (clientSecret) {
+    headers.Authorization = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
+  } else {
+    body.set('client_id', clientId);
+  }
+
+  const res = await axios.post('https://accounts.spotify.com/api/token', body.toString(), {
+    headers,
+    timeout: 7000
+  });
 
   return res.data;
 }
@@ -211,132 +345,485 @@ async function handleSpotifyCallback(code, redirectUri) {
 async function getUserSpotifyProfile(userAccessToken) {
   const res = await axios.get('https://api.spotify.com/v1/me', {
     headers: { Authorization: `Bearer ${userAccessToken}` },
-    timeout: 5000,
+    timeout: 6000,
   });
 
   const u = res.data;
+  const avatarUrl = u.images?.[0]?.url || null;
   return {
     id: u.id,
     displayName: u.display_name || u.id,
-    email: u.email,
-    avatarUrl: u.images?.[0]?.url || null,
+    display_name: u.display_name || u.id,
+    email: u.email || null,
+    avatarUrl,
+    images: u.images || (avatarUrl ? [{ url: avatarUrl }] : []),
     spotifyUrl: u.external_urls?.spotify || `https://open.spotify.com/user/${u.id}`,
     followers: u.followers?.total || 0,
-    product: u.product || 'free'
+    product: u.product || 'free',
+    country: u.country || null
   };
 }
 
 /**
- * Fetch Current User's Personal Spotify Playlists
+ * Fetch ALL Current User's Personal & Followed Spotify Playlists (Paginated)
  */
 async function getUserSpotifyPlaylists(userAccessToken) {
-  const res = await axios.get('https://api.spotify.com/v1/me/playlists?limit=50', {
-    headers: { Authorization: `Bearer ${userAccessToken}` },
-    timeout: 6000,
-  });
+  const allPlaylists = [];
+  let nextUrl = 'https://api.spotify.com/v1/me/playlists?limit=50';
+  let page = 0;
 
-  const items = res.data.items || [];
-  return items.map(p => ({
-    id: `spotify_${p.id}`,
-    spotifyPlaylistId: p.id,
-    title: p.name,
-    description: p.description || 'Spotify Personal Playlist',
-    emoji: '🟢',
-    color: 'from-[#1ed760] to-slate-900',
-    artworkUrl: p.images?.[0]?.url || 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=300',
-    tracksCount: p.tracks?.total || 0,
-    spotifyUrl: p.external_urls?.spotify
-  }));
+  while (nextUrl && page < 20) {
+    page++;
+    const res = await axios.get(nextUrl, {
+      headers: { Authorization: `Bearer ${userAccessToken}` },
+      timeout: 7000,
+    });
+
+    const items = res.data.items || [];
+    for (const p of items) {
+      if (!p || !p.id) continue;
+      const totalCount = p.items?.total ?? p.tracks?.total ?? 0;
+      allPlaylists.push({
+        id: `spotify_${p.id}`,
+        spotifyPlaylistId: p.id,
+        spotifyUri: p.uri || `spotify:playlist:${p.id}`,
+        title: p.name || 'Untitled Playlist',
+        description: p.description || 'Spotify Personal Playlist',
+        owner: p.owner?.display_name || p.owner?.id || 'Spotify User',
+        isPublic: p.public !== false,
+        collaborative: Boolean(p.collaborative),
+        emoji: '🟢',
+        color: 'from-[#1ed760] to-cyan-900',
+        artworkUrl: p.images?.[0]?.url || 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=400',
+        trackCount: totalCount,
+        tracksCount: totalCount,
+        spotifyUrl: p.external_urls?.spotify || `https://open.spotify.com/playlist/${p.id}`,
+        isSpotify: true
+      });
+    }
+    nextUrl = res.data.next;
+  }
+
+  return allPlaylists;
 }
 
 /**
- * Fetch Spotify Playlist using User Access Token (API) or Embed Extractor
- * Guarantees 100% exact tracks matching original Spotify playlist.
+ * Fetch Current User's Saved / Liked Tracks directly from Spotify
+ */
+async function getUserSavedTracks(userAccessToken, maxPages = 4) {
+  const tracks = [];
+  let nextUrl = 'https://api.spotify.com/v1/me/tracks?limit=50';
+  let page = 0;
+
+  while (nextUrl && page < maxPages) {
+    page++;
+    const res = await axios.get(nextUrl, {
+      headers: { Authorization: `Bearer ${userAccessToken}` },
+      timeout: 7000
+    });
+    const items = res.data.items || [];
+    for (const entry of items) {
+      const rawTrack = entry?.item || entry?.track || (entry?.name ? entry : null);
+      const mapped = mapSpotifyTrackObject(rawTrack, null, 'Liked Songs');
+      if (mapped) tracks.push(mapped);
+    }
+    nextUrl = res.data.next;
+  }
+
+  return {
+    id: 'spotify_liked_songs',
+    spotifyPlaylistId: 'liked_songs',
+    title: 'Liked Songs (Spotify)',
+    description: 'Your saved tracks synced directly from your connected Spotify library',
+    emoji: '💚',
+    color: 'from-[#450af5] to-cyan-700',
+    artworkUrl: tracks[0]?.artworkUrl || 'https://misc.scdn.co/liked-songs/liked-songs-640.png',
+    trackCount: tracks.length,
+    tracksCount: tracks.length,
+    tracks,
+    isSpotify: true,
+    isSavedTracks: true
+  };
+}
+
+/**
+ * Fetch Spotify Playlist using User Access Token (Official API with Full Pagination) or Embed Fallback
  */
 async function getSpotifyPlaylist(playlistIdOrUrl, userAccessToken = null) {
   let playlistId = (playlistIdOrUrl || '').trim();
+  if (playlistId.includes('spotify.link') || playlistId.includes('spoti.fi')) {
+    try {
+      const redirectRes = await axios.head(playlistId, { maxRedirects: 5, timeout: 5000 });
+      if (redirectRes.request?.res?.responseUrl) {
+        playlistId = redirectRes.request.res.responseUrl;
+      }
+    } catch (e) {}
+  }
+
   const match = playlistId.match(/playlist[\/:]([a-zA-Z0-9]+)/);
   if (match) {
     playlistId = match[1];
   }
 
-  // If userAccessToken is provided, attempt official Spotify Web API first
   if (userAccessToken) {
-    try {
-      const detailsRes = await axios.get(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name,description,images`, {
+    const detailsRes = await axios.get(
+      `https://api.spotify.com/v1/playlists/${playlistId}`,
+      {
         headers: { Authorization: `Bearer ${userAccessToken}` },
-        timeout: 6000
-      });
-      const playlistDetails = detailsRes.data;
+        timeout: 7000
+      }
+    );
+    const playlistDetails = detailsRes.data;
+    const playlistArtwork = playlistDetails?.images?.[0]?.url || 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600';
+    const playlistName = playlistDetails?.name || 'Spotify Playlist';
 
-      let allTracks = [];
-      let nextUrl = `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100`;
-      let pageCount = 0;
+    const allTracks = [];
+    // Spotify Feb 2026 Web API uses /playlists/{id}/items; fallback to legacy /tracks if needed
+    let nextUrl = `https://api.spotify.com/v1/playlists/${playlistId}/items?limit=100`;
+    let pageCount = 0;
 
-      while (nextUrl && pageCount < 20) {
+    const extractMappedFromPage = (itemsList) => {
+      for (const entry of (itemsList || [])) {
+        const rawObj = entry?.item || entry?.track || (entry?.name ? entry : null);
+        if (!rawObj) continue;
+        const mapped = mapSpotifyTrackObject(rawObj, playlistArtwork, playlistName);
+        if (mapped) allTracks.push(mapped);
+      }
+    };
+
+    try {
+      while (nextUrl && pageCount < 25) {
         pageCount++;
-        const tracksRes = await axios.get(nextUrl, {
+        const itemsRes = await axios.get(nextUrl, {
           headers: { Authorization: `Bearer ${userAccessToken}` },
-          timeout: 7000
+          timeout: 8000
         });
-        const items = tracksRes.data.items || [];
-        for (const item of items) {
-          const t = item.track;
-          if (!t || !t.name) continue;
-          const durationMs = t.duration_ms || 0;
-          const mins = Math.floor(durationMs / 60000);
-          const secs = Math.floor((durationMs % 60000) / 1000);
-          const durationFormatted = durationMs > 0 ? `${mins}:${secs < 10 ? '0' : ''}${secs}` : '3:30';
-          const artistNames = (t.artists || []).map(a => a.name).join(', ');
-          const artwork = t.album?.images?.[0]?.url || playlistDetails?.images?.[0]?.url || 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600';
-
-          allTracks.push({
-            title: t.name,
-            artist: artistNames,
-            album: t.album?.name || playlistDetails?.name || 'Spotify Track',
-            duration: durationFormatted,
-            streamCount: 'Spotify Official',
-            popularity: t.popularity || 85,
-            reason: 'Official Spotify Track',
-            artworkUrl: artwork,
-            previewUrl: t.preview_url || null,
-            spotifyUrl: t.external_urls?.spotify || `https://open.spotify.com/track/${t.id}`,
-            youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(t.name + ' ' + artistNames)}`,
-            candidateVideoIds: [],
-            youtubeVideoId: null,
-            isSpotify: true
+        extractMappedFromPage(itemsRes.data.items);
+        nextUrl = itemsRes.data.next;
+      }
+    } catch (itemsErr) {
+      const status = itemsErr.response?.status;
+      // Legacy /tracks endpoint fallback if /items is unsupported on an older app/version
+      if (allTracks.length === 0 && (status === 404 || status === 400 || status === 405)) {
+        nextUrl = `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100`;
+        pageCount = 0;
+        while (nextUrl && pageCount < 25) {
+          pageCount++;
+          const tracksRes = await axios.get(nextUrl, {
+            headers: { Authorization: `Bearer ${userAccessToken}` },
+            timeout: 8000
           });
+          extractMappedFromPage(tracksRes.data.items);
+          nextUrl = tracksRes.data.next;
         }
-        nextUrl = tracksRes.data.next;
+      } else if (allTracks.length === 0) {
+        // Check if embedded items or tracks already came inside detailsRes
+        const embedded = playlistDetails?.items?.items || playlistDetails?.tracks?.items;
+        if (Array.isArray(embedded) && embedded.length > 0) {
+          extractMappedFromPage(embedded);
+        } else if (playlistDetails?.public !== false) {
+          // Public playlist fallback if Dev Mode /items endpoint returned 403 for followed/editorial playlist
+          try {
+            const pub = await importSpotifyPlaylist(playlistId);
+            if (pub?.tracks?.length > 0) {
+              return { ...pub, title: playlistName, artworkUrl: playlistArtwork };
+            }
+          } catch (e) {}
+        }
+        if (allTracks.length === 0) {
+          throw itemsErr;
+        }
       }
-
-      if (allTracks.length > 0) {
-        return {
-          id: `spotify_${playlistId}`,
-          title: playlistDetails?.name || 'Spotify Playlist',
-          description: playlistDetails?.description || 'Official Spotify Playlist',
-          emoji: '🟢',
-          color: 'from-[#1ed760] to-slate-900',
-          artworkUrl: playlistDetails?.images?.[0]?.url || allTracks[0]?.artworkUrl || 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600',
-          tracks: allTracks,
-          isSpotify: true
-        };
-      }
-    } catch (apiErr) {
-      // Fallback to embed extractor below
     }
+
+    return {
+      id: `spotify_${playlistId}`,
+      spotifyPlaylistId: playlistId,
+      spotifyUri: playlistDetails?.uri || `spotify:playlist:${playlistId}`,
+      title: playlistName,
+      description: playlistDetails?.description || 'Official Spotify Playlist',
+      owner: playlistDetails?.owner?.display_name || playlistDetails?.owner?.id || 'Spotify User',
+      emoji: '🟢',
+      color: 'from-[#1ed760] to-cyan-900',
+      artworkUrl: playlistArtwork,
+      trackCount: allTracks.length,
+      tracksCount: allTracks.length,
+      spotifyUrl: playlistDetails?.external_urls?.spotify || `https://open.spotify.com/playlist/${playlistId}`,
+      tracks: allTracks,
+      isSpotify: true
+    };
   }
 
-  // Fallback to high-res embed extractor
   return await importSpotifyPlaylist(playlistId);
 }
 
+/**
+ * Search official Spotify catalog using User Token or App Token
+ */
+async function searchSpotifyTracks(query, accessToken, limit = 10) {
+  if (!query || !accessToken) return [];
+  try {
+    const res = await spotifyApiRequest({
+      method: 'get',
+      url: 'https://api.spotify.com/v1/search',
+      params: { q: query, type: 'track', limit },
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeout: 5000
+    });
+    const items = res.data?.tracks?.items || [];
+    return items.map(t => mapSpotifyTrackObject(t, null, 'Spotify')).filter(Boolean);
+  } catch (e) {
+    return [];
+  }
+}
+
+/**
+ * Search real Spotify Tracks, Artists, and Albums cleanly
+ */
+async function searchSpotifyCatalog(query, accessToken, limit = 12) {
+  if (!query || !accessToken) return { tracks: [], artists: [], albums: [] };
+  const res = await spotifyApiRequest({
+    method: 'get',
+    url: 'https://api.spotify.com/v1/search',
+    params: { q: query, type: 'track,artist,album', limit },
+    headers: { Authorization: `Bearer ${accessToken}` },
+    timeout: 6000
+  });
+
+  const tracks = (res.data?.tracks?.items || [])
+    .map(t => mapSpotifyTrackObject(t, null, 'Spotify'))
+    .filter(Boolean);
+
+  const artists = (res.data?.artists?.items || []).map(a => ({
+    id: a.id,
+    name: a.name,
+    artworkUrl: a.images?.[0]?.url || null,
+    followers: a.followers?.total || 0,
+    genres: (a.genres || []).slice(0, 3),
+    spotifyUrl: a.external_urls?.spotify || `https://open.spotify.com/artist/${a.id}`
+  }));
+
+  const albums = (res.data?.albums?.items || []).map(al => ({
+    id: al.id,
+    name: al.name,
+    artist: (al.artists || []).map(x => x.name).filter(Boolean).join(', ') || 'Unknown Artist',
+    artworkUrl: al.images?.[0]?.url || null,
+    releaseDate: al.release_date || null,
+    totalTracks: al.total_tracks || 0,
+    spotifyUrl: al.external_urls?.spotify || `https://open.spotify.com/album/${al.id}`
+  }));
+
+  return { tracks, artists, albums };
+}
+
+/**
+ * Retrieve User's Saved Albums from Spotify Library
+ */
+async function getUserSavedAlbums(userAccessToken, maxPages = 2) {
+  const albums = [];
+  let nextUrl = 'https://api.spotify.com/v1/me/albums?limit=50';
+  let page = 0;
+
+  while (nextUrl && page < maxPages) {
+    page++;
+    const res = await spotifyApiRequest({
+      method: 'get',
+      url: nextUrl,
+      headers: { Authorization: `Bearer ${userAccessToken}` },
+      timeout: 7000
+    });
+    for (const entry of (res.data?.items || [])) {
+      const al = entry?.album;
+      if (!al || !al.id) continue;
+      albums.push({
+        id: al.id,
+        name: al.name,
+        artist: (al.artists || []).map(a => a.name).filter(Boolean).join(', ') || 'Unknown Artist',
+        artworkUrl: al.images?.[0]?.url || null,
+        releaseDate: al.release_date || null,
+        totalTracks: al.total_tracks || al.tracks?.total || 0,
+        spotifyUrl: al.external_urls?.spotify || `https://open.spotify.com/album/${al.id}`
+      });
+    }
+    nextUrl = res.data?.next;
+  }
+
+  return albums;
+}
+
+/**
+ * Add Track URIs to an Existing User-Owned Spotify Playlist
+ */
+async function addTracksToSpotifyPlaylist(userAccessToken, playlistId, trackUris = []) {
+  const validUris = (trackUris || []).filter(u => typeof u === 'string' && u.startsWith('spotify:track:'));
+  if (validUris.length === 0) throw new Error('At least one valid Spotify track URI is required.');
+  const headers = { Authorization: `Bearer ${userAccessToken}`, 'Content-Type': 'application/json' };
+
+  for (let i = 0; i < validUris.length; i += 100) {
+    const batch = validUris.slice(i, i + 100);
+    try {
+      await spotifyApiRequest({
+        method: 'post',
+        url: `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/items`,
+        data: { uris: batch },
+        headers,
+        timeout: 7000
+      });
+    } catch (err) {
+      const st = err.response?.status;
+      if (st === 404 || st === 405 || st === 400) {
+        await spotifyApiRequest({
+          method: 'post',
+          url: `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks`,
+          data: { uris: batch },
+          headers,
+          timeout: 7000
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+  return { addedCount: validUris.length };
+}
+
+/**
+ * Save Track IDs/URIs into the User's Spotify Liked Library when permitted
+ */
+async function saveSpotifyTracksForUser(userAccessToken, trackIds = []) {
+  const cleanIds = (trackIds || [])
+    .map(id => String(id || '').replace('spotify:track:', '').trim())
+    .filter(Boolean)
+    .slice(0, 50);
+  if (cleanIds.length === 0) throw new Error('Valid Spotify track ID is required.');
+
+  const headers = { Authorization: `Bearer ${userAccessToken}`, 'Content-Type': 'application/json' };
+  const uris = cleanIds.map(id => `spotify:track:${id}`);
+
+  try {
+    await spotifyApiRequest({
+      method: 'put',
+      url: 'https://api.spotify.com/v1/me/library',
+      params: { uris: uris.join(',') },
+      headers,
+      timeout: 7000
+    });
+    return { savedCount: cleanIds.length };
+  } catch (err) {
+    const st = err.response?.status;
+    if (st === 404 || st === 405 || st === 400) {
+      await spotifyApiRequest({
+        method: 'put',
+        url: 'https://api.spotify.com/v1/me/tracks',
+        data: { ids: cleanIds },
+        headers,
+        timeout: 7000
+      });
+      return { savedCount: cleanIds.length };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Fetch Active Spotify Connect Playback Devices
+ */
+async function getUserSpotifyDevices(userAccessToken) {
+  const res = await spotifyApiRequest({
+    method: 'get',
+    url: 'https://api.spotify.com/v1/me/player/devices',
+    headers: { Authorization: `Bearer ${userAccessToken}` },
+    timeout: 6000
+  });
+  return res.data?.devices || [];
+}
+
+/**
+ * Transfer Playback to a Selected Spotify Connect Device
+ */
+async function transferSpotifyPlayback(userAccessToken, deviceId, play = true) {
+  if (!deviceId) throw new Error('Spotify deviceId is required.');
+  await spotifyApiRequest({
+    method: 'put',
+    url: 'https://api.spotify.com/v1/me/player',
+    data: { device_ids: [deviceId], play: Boolean(play) },
+    headers: { Authorization: `Bearer ${userAccessToken}`, 'Content-Type': 'application/json' },
+    timeout: 6000
+  });
+  return { success: true };
+}
+
+/**
+ * Create a playlist in the user's actual Spotify account & add tracks (Honest API operation)
+ */
+async function createAndPopulateSpotifyPlaylist(userAccessToken, spotifyUserId, { name, description = '', trackUris = [], isPublic = false }) {
+  const payload = {
+    name: name || 'AuraBeat AI Mood Mix',
+    description: description || 'Created with AuraBeat AI Mood Player',
+    public: Boolean(isPublic)
+  };
+  const headers = {
+    Authorization: `Bearer ${userAccessToken}`,
+    'Content-Type': 'application/json'
+  };
+
+  let createRes;
+  try {
+    createRes = await spotifyApiRequest({
+      method: 'post',
+      url: 'https://api.spotify.com/v1/me/playlists',
+      data: payload,
+      headers,
+      timeout: 7000
+    });
+  } catch (err) {
+    const st = err.response?.status;
+    if (st === 404 || st === 405 || st === 400) {
+      createRes = await spotifyApiRequest({
+        method: 'post',
+        url: `https://api.spotify.com/v1/users/${encodeURIComponent(spotifyUserId)}/playlists`,
+        data: payload,
+        headers,
+        timeout: 7000
+      });
+    } else {
+      throw err;
+    }
+  }
+
+  const created = createRes.data;
+  const validUris = (trackUris || []).filter(u => typeof u === 'string' && u.startsWith('spotify:track:'));
+
+  // Add items in batches of 100 (/items for 2026 API with /tracks fallback)
+  if (validUris.length > 0) {
+    await addTracksToSpotifyPlaylist(userAccessToken, created.id, validUris);
+  }
+
+  return {
+    id: created.id,
+    title: created.name,
+    spotifyUrl: created.external_urls?.spotify || `https://open.spotify.com/playlist/${created.id}`,
+    addedCount: validUris.length
+  };
+}
+
 module.exports = {
+  SPOTIFY_SCOPES,
   getAccessToken,
   importSpotifyPlaylist,
   getSpotifyPlaylist,
   getSpotifyAuthUrl,
   handleSpotifyCallback,
   getUserSpotifyProfile,
-  getUserSpotifyPlaylists
+  getUserSpotifyPlaylists,
+  getUserSavedTracks,
+  getUserSavedAlbums,
+  refreshUserAccessToken,
+  searchSpotifyTracks,
+  searchSpotifyCatalog,
+  addTracksToSpotifyPlaylist,
+  saveSpotifyTracksForUser,
+  getUserSpotifyDevices,
+  transferSpotifyPlayback,
+  createAndPopulateSpotifyPlaylist
 };
