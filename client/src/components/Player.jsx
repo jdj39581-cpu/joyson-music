@@ -58,10 +58,10 @@ function parseDurationToSeconds(durationStr, durationSeconds, durationMs) {
   if (typeof durationStr === "string" && durationStr.includes(":")) {
     const parts = durationStr.split(":").map(Number);
     if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
-      return Math.max(10, parts[0] * 60 + parts[1]);
+      return Math.max(1, parts[0] * 60 + parts[1]);
     }
   }
-  return 210;
+  return null;
 }
 
 // Clean Spotify & YouTube SVG Icons
@@ -539,6 +539,20 @@ export default function Player({
   const [isShuffle, setIsShuffle] = useState(false);
   const [activePlaybackEngine, setActivePlaybackEngine] = useState("audio"); // 'youtube' | 'audio' | 'unavailable'
   const [playbackStatusMessage, setPlaybackStatusMessage] = useState("");
+  const [showPlaybackDiagnostics, setShowPlaybackDiagnostics] = useState(false);
+  const [playbackDiagnostics, setPlaybackDiagnostics] = useState({
+    title: "",
+    artist: "",
+    selectedSource: "none",
+    candidatesFound: 0,
+    verifiedCount: 0,
+    rejectedCount: 0,
+    validationResult: "idle",
+    ytErrorCode: null,
+    cacheStatus: "none",
+    fallbackReason: null,
+    actualDurationSeconds: null
+  });
   const [manualYoutubeUrl, setManualYoutubeUrl] = useState("");
   const [selectedLyricsLanguage, setSelectedLyricsLanguage] = useState(null);
   const [copied, setCopied] = useState(false);
@@ -631,12 +645,20 @@ export default function Player({
   const playHtml5AudioRef = useRef(null);
   const showToastRef = useRef(null);
   const currentYtVideoIdRef = useRef(null);
+  const currentYtPlayReqIdRef = useRef(0);
+  const currentAudioPlayReqIdRef = useRef(0);
+  const activeYtCandidatesRef = useRef([]);
+  const activePlayRequestIdRef = useRef(0);
   const failedYtVideoIdsRef = useRef(new Set());
   const pendingYtLoadRef = useRef(null);
   const pendingYtTimerRef = useRef(null);
   const ytReadyRef = useRef(false);
   const playbackSpeedRef = useRef(playbackSpeed);
   playbackSpeedRef.current = playbackSpeed;
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
 
   // Screen Wake Lock API Request / Release
   const requestWakeLock = async () => {
@@ -744,6 +766,39 @@ export default function Player({
     }
   };
 
+  const isCurrentAudioEvent = () =>
+    activeEngineRef.current === 'audio' &&
+    currentAudioPlayReqIdRef.current === activePlayRequestIdRef.current;
+
+  const tryLoadUntriedYouTubeCandidate = (candidates, excludeId, track, reqId, reasonLabel = "") => {
+    if (!ytPlayerRef.current || typeof ytPlayerRef.current.loadVideoById !== 'function') {
+      return false;
+    }
+    const maxAttempts = Array.isArray(candidates) ? candidates.length : 0;
+    for (let i = 0; i < maxAttempts; i++) {
+      const nextCandidate = candidates.find(id => id && id !== excludeId && !failedYtVideoIdsRef.current.has(id));
+      if (!nextCandidate) return false;
+      currentYtVideoIdRef.current = nextCandidate;
+      currentYtPlayReqIdRef.current = reqId;
+      setPlaybackStatusMessage(reasonLabel ? `${reasonLabel} Trying alternate official YouTube video...` : "Trying alternate official YouTube video...");
+      setCurrentTrack(prev => (trackMatchesRef(prev, track) ? { ...prev, youtubeVideoId: nextCandidate } : prev));
+      try {
+        setActivePlaybackEngine('youtube');
+        ytPlayerRef.current.loadVideoById(nextCandidate);
+        ytPlayerRef.current.playVideo();
+        return true;
+      } catch (err) {
+        // Mark synchronously failing candidate as failed and continue rotating without looping
+        recordFailedVideoId(nextCandidate, track);
+      }
+    }
+    return false;
+  };
+
+  const updateDiagnostics = (patch) => {
+    setPlaybackDiagnostics(prev => ({ ...prev, ...patch }));
+  };
+
   const initYtPlayer = () => {
     if (window.YT && window.YT.Player && !ytPlayerRef.current) {
       try {
@@ -760,36 +815,51 @@ export default function Player({
           events: {
             onReady: (e) => {
               ytReadyRef.current = true;
-              e.target.setVolume(volume * 100);
+              e.target.setVolume(isMutedRef.current ? 0 : volumeRef.current * 100);
               const pending = pendingYtLoadRef.current;
-              if (pending && pending.videoId && trackMatchesRef(currentTrackRef.current, pending.track)) {
+              if (pending && pending.videoId && pending.playReqId === activePlayRequestIdRef.current) {
                 clearPendingYtLoad();
                 try {
                   currentYtVideoIdRef.current = pending.videoId;
+                  currentYtPlayReqIdRef.current = pending.playReqId;
+                  activeYtCandidatesRef.current = pending.candidateVideoIds || [pending.videoId];
                   setActivePlaybackEngine('youtube');
-                  setPlaybackStatusMessage("");
+                  setPlaybackStatusMessage("Loading full-length YouTube video...");
+                  updateDiagnostics({
+                    selectedSource: 'youtube_iframe',
+                    ytErrorCode: null,
+                    fallbackReason: null
+                  });
                   e.target.loadVideoById(pending.videoId);
                   e.target.playVideo();
                   if (playbackSpeedRef.current !== 1.0 && typeof e.target.setPlaybackRate === 'function') {
                     e.target.setPlaybackRate(playbackSpeedRef.current);
                   }
-                  setIsPlaying(true);
                   backgroundAudioKeepAlive.start();
                 } catch (err) {
-                  if (playHtml5AudioRef.current) {
-                    playHtml5AudioRef.current(pending.track, "YouTube player failed to load this video.");
+                  if (pending.playReqId === activePlayRequestIdRef.current && playHtml5AudioRef.current) {
+                    updateDiagnostics({ fallbackReason: 'YouTube loadVideoById threw an exception' });
+                    playHtml5AudioRef.current(pending.track, "YouTube player failed to load this video.", pending.playReqId);
                   }
                 }
               }
             },
             onStateChange: (event) => {
               if (activeEngineRef.current !== 'youtube') return;
+              if (currentYtPlayReqIdRef.current !== activePlayRequestIdRef.current) return;
               if (event.data === window.YT.PlayerState.PLAYING) {
                 setIsPlaying(true);
                 setPlaybackStatusMessage("");
                 const fullDuration = ytPlayerRef.current?.getDuration();
-                if (fullDuration && fullDuration > 15) {
+                if (fullDuration && fullDuration > 10) {
                   setDuration(fullDuration);
+                  updateDiagnostics({
+                    selectedSource: 'youtube_iframe',
+                    actualDurationSeconds: Math.round(fullDuration),
+                    ytErrorCode: null
+                  });
+                } else {
+                  updateDiagnostics({ selectedSource: 'youtube_iframe', ytErrorCode: null });
                 }
               } else if (event.data === window.YT.PlayerState.PAUSED) {
                 setIsPlaying(false);
@@ -797,38 +867,51 @@ export default function Player({
                 if (handleNextTrackRef.current) handleNextTrackRef.current();
               }
             },
-            onError: () => {
+            onError: (event) => {
+              // Ignore stale errors from a previous track or non-YouTube engine
+              if (activeEngineRef.current !== 'youtube') return;
+              if (currentYtPlayReqIdRef.current !== activePlayRequestIdRef.current) return;
+
               clearPendingYtLoad();
+              const ytErrorCode = event?.data ?? null;
               const failedId = currentYtVideoIdRef.current;
               const fallbackTrack = currentTrackRef.current;
+              const reqId = currentYtPlayReqIdRef.current;
+
               if (failedId) {
                 recordFailedVideoId(failedId, fallbackTrack);
               }
 
-              // Automatically try the next untried candidate video before falling back to a 30s preview!
-              const candidates = Array.isArray(fallbackTrack?.candidateVideoIds)
-                ? fallbackTrack.candidateVideoIds
-                : [];
-              const nextCandidate = candidates.find(id => id && id !== failedId && !failedYtVideoIdsRef.current.has(id));
-              if (nextCandidate && ytPlayerRef.current && typeof ytPlayerRef.current.loadVideoById === 'function') {
-                currentYtVideoIdRef.current = nextCandidate;
-                setPlaybackStatusMessage("Trying alternate official YouTube video...");
-                setCurrentTrack(prev => (trackMatchesRef(prev, fallbackTrack) ? { ...prev, youtubeVideoId: nextCandidate } : prev));
-                try {
-                  setActivePlaybackEngine('youtube');
-                  ytPlayerRef.current.loadVideoById(nextCandidate);
-                  ytPlayerRef.current.playVideo();
-                  setIsPlaying(true);
-                  return;
-                } catch (err) {
-                  recordFailedVideoId(nextCandidate, fallbackTrack);
-                }
+              // Rotate deterministically through remaining untried candidates (handles sync throws & prevents infinite loops!)
+              const candidates = Array.isArray(activeYtCandidatesRef.current) && activeYtCandidatesRef.current.length > 0
+                ? activeYtCandidatesRef.current
+                : (Array.isArray(fallbackTrack?.candidateVideoIds) ? fallbackTrack.candidateVideoIds : []);
+              const rotated = tryLoadUntriedYouTubeCandidate(
+                candidates,
+                failedId,
+                fallbackTrack,
+                reqId,
+                `YouTube error ${ytErrorCode ?? ''}.`.trim()
+              );
+              if (rotated) {
+                updateDiagnostics({
+                  ytErrorCode,
+                  validationResult: `error_${ytErrorCode ?? 'unknown'}_rotating`,
+                  selectedSource: 'youtube_iframe'
+                });
+                return;
               }
 
-              const msg = "YouTube video could not be embedded. Falling back to short iTunes preview...";
+              const reason = `All YouTube candidates failed (last IFrame error code: ${ytErrorCode ?? 'unknown'})`;
+              updateDiagnostics({
+                ytErrorCode,
+                validationResult: `error_${ytErrorCode ?? 'unknown'}`,
+                fallbackReason: reason
+              });
+              const msg = `YouTube video could not be embedded (error ${ytErrorCode ?? 'unknown'}). Falling back to short iTunes preview...`;
               setPlaybackStatusMessage(msg);
               if (fallbackTrack && playHtml5AudioRef.current) {
-                playHtml5AudioRef.current(fallbackTrack, "YouTube video unavailable for embedding.");
+                playHtml5AudioRef.current(fallbackTrack, reason, reqId);
               } else {
                 setIsPlaying(false);
                 backgroundAudioKeepAlive.stop();
@@ -1313,20 +1396,53 @@ export default function Player({
   }, [sleepTimerMinutes]);
 
   // Unified Independent Playback Function (Official YouTube IFrame Embed -> iTunes Preview Fallback)
+  // Deterministic request-ID cancellation ensures async lookups can NEVER overwrite a newer selected track.
   const playTrack = async (track) => {
     if (!track) return;
+    const playReqId = ++activePlayRequestIdRef.current;
+    clearPendingYtLoad();
+
     if (track.unavailable || track.isLocal) {
       setIsPlaying(false);
+      setDuration(null);
       backgroundAudioKeepAlive.stop();
+      setActivePlaybackEngine('unavailable');
       setPlaybackStatusMessage(`"${track.title}" is local or unavailable for streaming.`);
+      setPlaybackDiagnostics({
+        title: track.title || "",
+        artist: track.artist || "",
+        selectedSource: "unavailable",
+        candidatesFound: 0,
+        verifiedCount: 0,
+        rejectedCount: 0,
+        validationResult: "local_or_unavailable",
+        ytErrorCode: null,
+        cacheStatus: "none",
+        fallbackReason: "Track is local or marked unavailable",
+        actualDurationSeconds: null
+      });
       showToast(`"${track.title}" is local or unavailable for streaming.`);
       return;
     }
 
     setCurrentTrack(track);
     setCurrentTime(0);
-    setPlaybackStatusMessage("");
-    setDuration(parseDurationToSeconds(track.duration, track.durationSeconds, track.durationMs));
+    setIsPlaying(false);
+    setPlaybackStatusMessage("Finding full-length official YouTube video...");
+    setDuration(null); // Never display a fabricated 3:30 duration before the actual playback source reports its length!
+    setPlaybackDiagnostics({
+      title: track.title || "",
+      artist: track.artist || "",
+      selectedSource: "loading",
+      candidatesFound: 0,
+      verifiedCount: 0,
+      rejectedCount: 0,
+      validationResult: "resolving",
+      ytErrorCode: null,
+      cacheStatus: "none",
+      fallbackReason: null,
+      actualDurationSeconds: null
+    });
 
     // Automatically show synchronized lyrics when a song starts playing
     if (autoShowLyrics) {
@@ -1348,10 +1464,11 @@ export default function Player({
       speakDjIntro(track);
     }
 
-    // Auto-resolve 600x600 HD album artwork DP if missing
+    // Auto-resolve 600x600 HD album artwork DP if missing (non-blocking, guarded by track match)
     fetch(`/api/track-audio?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`)
       .then(res => res.json())
       .then(data => {
+        if (playReqId !== activePlayRequestIdRef.current) return;
         if (data.artworkUrl && (!track.artworkUrl || track.artworkUrl.includes('unsplash') || track.artworkUrl.includes('placeholder'))) {
           setCurrentTrack(prev => (trackMatchesRef(prev, track)) ? { ...prev, artworkUrl: data.artworkUrl } : prev);
           setTracks(prev => prev.map(t => (trackMatchesRef(t, track)) ? { ...t, artworkUrl: data.artworkUrl } : t));
@@ -1360,7 +1477,6 @@ export default function Player({
       .catch(() => {});
 
     // Attempt 1: Official YouTube Data API v3 Embed Lookup (skip session-failed video IDs)
-    clearPendingYtLoad();
     const rawCandidates = [
       ...(track.youtubeVideoId ? [track.youtubeVideoId] : []),
       ...(Array.isArray(track.candidateVideoIds) ? track.candidateVideoIds : [])
@@ -1368,35 +1484,62 @@ export default function Player({
     let videoId = rawCandidates[0] || null;
     let resolvedCandidates = rawCandidates;
     let ytUnavailableMsg = "";
+    let diagPatch = {
+      candidatesFound: rawCandidates.length,
+      verifiedCount: rawCandidates.length,
+      rejectedCount: 0,
+      cacheStatus: rawCandidates.length > 0 ? "hit" : "miss",
+      validationResult: rawCandidates.length > 0 ? "cached_valid" : "pending"
+    };
+
     if (!videoId) {
       try {
         const res = await fetch(`/api/candidate-videos?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`);
+        if (playReqId !== activePlayRequestIdRef.current) return; // Superseded by newer song selection!
         if (res.ok) {
           const data = await res.json();
           const apiCandidates = Array.isArray(data.videoIds) && data.videoIds.length > 0
             ? data.videoIds
             : (data.videoId ? [data.videoId] : []);
           const usable = apiCandidates.filter(id => id && !failedYtVideoIdsRef.current.has(id));
+          diagPatch = {
+            candidatesFound: typeof data.candidatesFound === "number" ? data.candidatesFound : apiCandidates.length,
+            verifiedCount: typeof data.verifiedCount === "number" ? data.verifiedCount : usable.length,
+            rejectedCount: typeof data.rejectedCount === "number" ? data.rejectedCount : 0,
+            cacheStatus: data.cacheStatus || (data.cached ? "hit" : "miss"),
+            validationResult: data.validationResult || (usable.length > 0 ? "verified" : "no_results")
+          };
           if (usable.length > 0) {
             videoId = usable[0];
             resolvedCandidates = usable;
             setTracks(prev => prev.map(t => (trackMatchesRef(t, track)) ? { ...t, youtubeVideoId: videoId, candidateVideoIds: usable } : t));
             setCurrentTrack(prev => (trackMatchesRef(prev, track)) ? { ...prev, youtubeVideoId: videoId, candidateVideoIds: usable } : prev);
-          } else if (data.message) {
-            ytUnavailableMsg = data.message;
+          } else {
+            ytUnavailableMsg = data.message || "No playable YouTube candidates found for this track.";
           }
+        } else {
+          ytUnavailableMsg = `YouTube candidate lookup failed (HTTP ${res.status}).`;
+          diagPatch.validationResult = `http_${res.status}`;
         }
       } catch (e) {
+        if (playReqId !== activePlayRequestIdRef.current) return;
         ytUnavailableMsg = "YouTube lookup could not be reached. Trying iTunes preview audio...";
+        diagPatch.validationResult = "network_error";
       }
     }
 
+    if (playReqId !== activePlayRequestIdRef.current) return;
+    updateDiagnostics(diagPatch);
+
     if (videoId) {
+      activeYtCandidatesRef.current = resolvedCandidates;
       if (ytPlayerRef.current && ytReadyRef.current && typeof ytPlayerRef.current.loadVideoById === 'function') {
         try {
           currentYtVideoIdRef.current = videoId;
+          currentYtPlayReqIdRef.current = playReqId;
           setActivePlaybackEngine('youtube');
-          setPlaybackStatusMessage("");
+          setPlaybackStatusMessage("Loading full-length YouTube video...");
+          updateDiagnostics({ selectedSource: 'youtube_iframe', fallbackReason: null });
           if (resolvedCandidates.length > 0) {
             setCurrentTrack(prev => (trackMatchesRef(prev, track)) ? { ...prev, youtubeVideoId: videoId, candidateVideoIds: resolvedCandidates } : prev);
           }
@@ -1405,7 +1548,6 @@ export default function Player({
           if (playbackSpeed !== 1.0 && typeof ytPlayerRef.current.setPlaybackRate === 'function') {
             ytPlayerRef.current.setPlaybackRate(playbackSpeed);
           }
-          setIsPlaying(true);
           backgroundAudioKeepAlive.start();
           if (!wakeLockSentinelRef.current && 'wakeLock' in navigator) {
             requestWakeLock();
@@ -1413,29 +1555,43 @@ export default function Player({
           return;
         } catch (e) {
           recordFailedVideoId(videoId, track);
-          ytUnavailableMsg = "YouTube player failed to load this video. Trying iTunes preview audio...";
+          const rotated = tryLoadUntriedYouTubeCandidate(resolvedCandidates, videoId, track, playReqId, "Initial YouTube video failed.");
+          if (rotated) {
+            updateDiagnostics({
+              selectedSource: 'youtube_iframe',
+              validationResult: 'sync_throw_rotating',
+              fallbackReason: null
+            });
+            backgroundAudioKeepAlive.start();
+            return;
+          }
+          ytUnavailableMsg = "YouTube player failed to load available videos. Trying iTunes preview audio...";
+          updateDiagnostics({ fallbackReason: ytUnavailableMsg });
         }
       } else {
-        // IFrame API script is still initializing — queue instead of silently downgrading to a 30s preview!
-        pendingYtLoadRef.current = { videoId, track };
+        // IFrame API script is still initializing — wait up to 4s instead of silently downgrading to a 30s preview!
+        pendingYtLoadRef.current = { videoId, track, playReqId, candidateVideoIds: resolvedCandidates };
         setActivePlaybackEngine('youtube');
-        setPlaybackStatusMessage("Loading official YouTube player...");
+        setPlaybackStatusMessage("Waiting for official YouTube player...");
+        updateDiagnostics({ selectedSource: 'youtube_iframe', fallbackReason: null });
         pendingYtTimerRef.current = setTimeout(() => {
-          if (pendingYtLoadRef.current && trackMatchesRef(currentTrackRef.current, track)) {
+          if (pendingYtLoadRef.current && pendingYtLoadRef.current.playReqId === activePlayRequestIdRef.current) {
+            const reason = "Official YouTube player did not initialize within 4s (possibly blocked by browser/network).";
             clearPendingYtLoad();
+            updateDiagnostics({ fallbackReason: reason, validationResult: "iframe_init_timeout" });
             if (playHtml5AudioRef.current) {
-              playHtml5AudioRef.current(track, "Official YouTube player could not load (possibly blocked by browser/network).");
+              playHtml5AudioRef.current(track, reason, playReqId);
             }
           }
-        }, 2500);
+        }, 4000);
         return;
       }
     }
 
-    if (ytUnavailableMsg) {
-      setPlaybackStatusMessage(ytUnavailableMsg);
-    }
-    await playHtml5Audio(track, ytUnavailableMsg);
+    const finalReason = ytUnavailableMsg || "No full-length YouTube source available.";
+    updateDiagnostics({ fallbackReason: finalReason });
+    setPlaybackStatusMessage(finalReason);
+    await playHtml5Audio(track, finalReason, playReqId);
   };
 
   const parseYouTubeVideoId = (input) => {
@@ -1466,10 +1622,7 @@ export default function Player({
       showToast("Please paste a valid YouTube video URL (youtube.com/watch?v=... or youtu.be/...).");
       return;
     }
-    if (!ytPlayerRef.current || typeof ytPlayerRef.current.loadVideoById !== "function") {
-      showToast("Official YouTube Player is still loading. Please try again in a second.");
-      return;
-    }
+    const playReqId = ++activePlayRequestIdRef.current;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute("src");
@@ -1478,9 +1631,25 @@ export default function Player({
     clearPendingYtLoad();
     failedYtVideoIdsRef.current.delete(videoId);
     currentYtVideoIdRef.current = videoId;
+    currentYtPlayReqIdRef.current = playReqId;
+    activeYtCandidatesRef.current = [videoId];
     setActivePlaybackEngine("youtube");
-    setPlaybackStatusMessage("");
+    setPlaybackStatusMessage("Loading full-length YouTube video...");
     setCurrentTime(0);
+    setDuration(null);
+    updateDiagnostics({
+      title: activeTrack?.title || "Manual YouTube URL",
+      artist: activeTrack?.artist || "",
+      selectedSource: "youtube_iframe",
+      candidatesFound: 1,
+      verifiedCount: 1,
+      rejectedCount: 0,
+      validationResult: "manual_url",
+      ytErrorCode: null,
+      cacheStatus: "manual",
+      fallbackReason: null,
+      actualDurationSeconds: null
+    });
     if (activeTrack) {
       const updated = {
         ...activeTrack,
@@ -1491,10 +1660,15 @@ export default function Player({
       setCurrentTrack(updated);
       setTracks(prev => prev.map(t => (trackMatchesRef(t, activeTrack) ? updated : t)));
     }
+    if (!ytPlayerRef.current || !ytReadyRef.current || typeof ytPlayerRef.current.loadVideoById !== "function") {
+      pendingYtLoadRef.current = { videoId, track: activeTrack, playReqId, candidateVideoIds: [videoId] };
+      setManualYoutubeUrl("");
+      showToast("Queued manual YouTube video while official player initializes.");
+      return;
+    }
     try {
       ytPlayerRef.current.loadVideoById(videoId);
       ytPlayerRef.current.playVideo();
-      setIsPlaying(true);
       setManualYoutubeUrl("");
       backgroundAudioKeepAlive.start();
       showToast("Playing full video via official YouTube Player.");
@@ -1503,10 +1677,12 @@ export default function Player({
     }
   };
 
-  const playHtml5Audio = async (track, fallbackReason = "") => {
+  const playHtml5Audio = async (track, fallbackReason = "", playReqId = activePlayRequestIdRef.current) => {
+    if (playReqId !== activePlayRequestIdRef.current) return;
     if (!track) {
       setActivePlaybackEngine('unavailable');
       setIsPlaying(false);
+      setDuration(null);
       backgroundAudioKeepAlive.stop();
       return;
     }
@@ -1515,22 +1691,43 @@ export default function Player({
     if (!audioUrl) {
       try {
         const res = await fetch(`/api/track-audio?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`);
+        if (playReqId !== activePlayRequestIdRef.current) return;
         if (res.ok) {
           const data = await res.json();
           audioUrl = data.previewUrl;
         }
-      } catch (e) {}
+      } catch (e) {
+        if (playReqId !== activePlayRequestIdRef.current) return;
+      }
     }
 
+    if (playReqId !== activePlayRequestIdRef.current) return;
+
     if (audioRef.current && audioUrl) {
+      currentAudioPlayReqIdRef.current = playReqId;
       setActivePlaybackEngine('audio');
+      // Never show the full-song duration (e.g. 3:30 / 4:04) while playing a 30s iTunes preview!
+      setDuration(null);
       audioRef.current.src = audioUrl;
       audioRef.current.currentTime = 0;
       audioRef.current.volume = isMuted ? 0 : volume;
       audioRef.current.playbackRate = playbackSpeed;
       try {
         await audioRef.current.play();
+        if (playReqId !== activePlayRequestIdRef.current) {
+          audioRef.current.pause();
+          return;
+        }
         setIsPlaying(true);
+        const realPreviewDur = (audioRef.current.duration && !isNaN(audioRef.current.duration))
+          ? Math.round(audioRef.current.duration)
+          : null;
+        if (realPreviewDur) setDuration(realPreviewDur);
+        updateDiagnostics({
+          selectedSource: 'itunes_preview',
+          fallbackReason: fallbackReason || 'No full-length YouTube video available',
+          actualDurationSeconds: realPreviewDur
+        });
         const previewNote = "Preview only — 15/30 seconds (iTunes). Use 'Open full song on YouTube' or paste a YouTube URL for full playback.";
         setPlaybackStatusMessage(fallbackReason ? `${fallbackReason} ${previewNote}` : previewNote);
         backgroundAudioKeepAlive.start();
@@ -1538,11 +1735,18 @@ export default function Player({
           requestWakeLock();
         }
       } catch (err) {
+        if (playReqId !== activePlayRequestIdRef.current) return;
         setActivePlaybackEngine('unavailable');
         setIsPlaying(false);
         setCurrentTime(0);
+        setDuration(null);
         backgroundAudioKeepAlive.stop();
         const msg = `Could not play preview for "${track.title}". Open full song on YouTube or paste a YouTube URL.`;
+        updateDiagnostics({
+          selectedSource: 'unavailable',
+          fallbackReason: msg,
+          actualDurationSeconds: null
+        });
         setPlaybackStatusMessage(msg);
         showToast(msg);
       }
@@ -1550,10 +1754,16 @@ export default function Player({
       setActivePlaybackEngine('unavailable');
       setIsPlaying(false);
       setCurrentTime(0);
+      setDuration(null);
       backgroundAudioKeepAlive.stop();
       const msg = fallbackReason
         ? `${fallbackReason} No preview audio was found for "${track.title}".`
         : `Playback unavailable for "${track.title}". Open full song on YouTube or paste a YouTube URL.`;
+      updateDiagnostics({
+        selectedSource: 'unavailable',
+        fallbackReason: msg,
+        actualDurationSeconds: null
+      });
       setPlaybackStatusMessage(msg);
       showToast(msg);
     }
@@ -1746,7 +1956,8 @@ export default function Player({
   };
 
   const handleSkipSeconds = (delta) => {
-    const target = Math.max(0, Math.min((duration || 210) - 1, currentTime + delta));
+    if (!duration || duration <= 0) return;
+    const target = Math.max(0, Math.min(duration - 1, currentTime + delta));
     handleSeekToTime(target);
   };
 
@@ -1959,7 +2170,29 @@ export default function Player({
                   <span>Apple Music</span>
                 </a>
               )}
+              <button
+                type="button"
+                onClick={() => setShowPlaybackDiagnostics(v => !v)}
+                className="px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] font-semibold text-slate-300 transition-all"
+              >
+                {showPlaybackDiagnostics ? "Hide Diagnostics" : "Playback Diagnostics"}
+              </button>
             </div>
+            {showPlaybackDiagnostics && (
+              <div className="p-2.5 rounded-lg bg-[#070b14] border border-cyan-500/20 text-[10px] font-mono text-slate-300 grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1">
+                <div><span className="text-slate-500">Source:</span> {playbackDiagnostics.selectedSource}</div>
+                <div><span className="text-slate-500">Cache:</span> {playbackDiagnostics.cacheStatus}</div>
+                <div><span className="text-slate-500">Candidates:</span> {playbackDiagnostics.candidatesFound} ({playbackDiagnostics.verifiedCount} valid / {playbackDiagnostics.rejectedCount} rejected)</div>
+                <div><span className="text-slate-500">Validation:</span> {playbackDiagnostics.validationResult}</div>
+                <div><span className="text-slate-500">YT Error:</span> {playbackDiagnostics.ytErrorCode ?? "none"}</div>
+                <div><span className="text-slate-500">Duration:</span> {playbackDiagnostics.actualDurationSeconds ? `${playbackDiagnostics.actualDurationSeconds}s` : "unknown"}</div>
+                {playbackDiagnostics.fallbackReason && (
+                  <div className="col-span-2 sm:col-span-3 text-amber-300 break-words">
+                    <span className="text-slate-500">Fallback:</span> {playbackDiagnostics.fallbackReason}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -1968,7 +2201,22 @@ export default function Player({
         ref={audioRef}
         preload="auto"
         playsInline
+        onLoadedMetadata={() => {
+          if (!isCurrentAudioEvent()) return;
+          if (audioRef.current?.duration && !isNaN(audioRef.current.duration)) {
+            setDuration(audioRef.current.duration);
+            updateDiagnostics({ actualDurationSeconds: Math.round(audioRef.current.duration) });
+          }
+        }}
+        onDurationChange={() => {
+          if (!isCurrentAudioEvent()) return;
+          if (audioRef.current?.duration && !isNaN(audioRef.current.duration)) {
+            setDuration(audioRef.current.duration);
+            updateDiagnostics({ actualDurationSeconds: Math.round(audioRef.current.duration) });
+          }
+        }}
         onTimeUpdate={() => {
+          if (!isCurrentAudioEvent()) return;
           if (!isDraggingScrubberRef.current && audioRef.current) {
             setCurrentTime(audioRef.current.currentTime);
             if (audioRef.current.duration && !isNaN(audioRef.current.duration)) {
@@ -1976,10 +2224,20 @@ export default function Player({
             }
           }
         }}
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
-        onEnded={handleNextTrack}
+        onPlay={() => {
+          if (!isCurrentAudioEvent()) return;
+          setIsPlaying(true);
+        }}
+        onPause={() => {
+          if (!isCurrentAudioEvent()) return;
+          setIsPlaying(false);
+        }}
+        onEnded={() => {
+          if (!isCurrentAudioEvent()) return;
+          handleNextTrack();
+        }}
         onError={() => {
+          if (!isCurrentAudioEvent()) return;
           if (!audioRef.current?.getAttribute('src')) return;
           const failedTrack = currentTrackRef.current;
           setIsPlaying(false);
@@ -2631,9 +2889,10 @@ export default function Player({
               <input 
                 type="range"
                 min="0"
-                max={duration || 210}
+                max={duration && duration > 0 ? duration : 0}
                 step="0.5"
-                value={Math.min(currentTime, duration || 210)}
+                value={duration && duration > 0 ? Math.min(currentTime, duration) : 0}
+                disabled={!duration || duration <= 0}
                 onMouseDown={() => { isDraggingScrubberRef.current = true; }}
                 onTouchStart={() => { isDraggingScrubberRef.current = true; }}
                 onMouseUp={() => { isDraggingScrubberRef.current = false; }}
@@ -2641,7 +2900,7 @@ export default function Player({
                 onChange={handleSeek}
                 className="w-full h-1.5 bg-white/15 hover:bg-cyan-400/40 accent-cyan-400 rounded-full appearance-none cursor-pointer transition-colors"
               />
-              <span className="w-10">{formatTime(duration || 210)}</span>
+              <span className="w-10">{duration && duration > 0 ? formatTime(duration) : "—"}</span>
             </div>
           </div>
 
@@ -2718,7 +2977,7 @@ export default function Player({
           <div className="absolute top-0 left-0 right-0 h-0.5 bg-white/10 rounded-t-xl overflow-hidden">
             <div 
               className="h-full bg-gradient-to-r from-cyan-400 to-blue-500" 
-              style={{ width: `${Math.min(100, (currentTime / (duration || 210)) * 100)}%` }} 
+              style={{ width: `${duration && duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0}%` }} 
             />
           </div>
 
@@ -2833,15 +3092,16 @@ export default function Player({
               <input 
                 type="range"
                 min="0"
-                max={duration || 210}
+                max={duration && duration > 0 ? duration : 0}
                 step="0.5"
-                value={Math.min(currentTime, duration || 210)}
+                value={duration && duration > 0 ? Math.min(currentTime, duration) : 0}
+                disabled={!duration || duration <= 0}
                 onChange={handleSeek}
                 className="w-full h-1.5 bg-white/20 accent-cyan-400 rounded-full cursor-pointer"
               />
               <div className="flex justify-between text-[11px] font-mono text-slate-400">
                 <span>{formatTime(currentTime)}</span>
-                <span>{formatTime(duration || 210)}</span>
+                <span>{duration && duration > 0 ? formatTime(duration) : "—"}</span>
               </div>
             </div>
 
@@ -3149,9 +3409,10 @@ export default function Player({
             <input 
               type="range"
               min="0"
-              max={duration || 210}
+              max={duration && duration > 0 ? duration : 0}
               step="0.5"
-              value={currentTime}
+              value={duration && duration > 0 ? Math.min(currentTime, duration) : 0}
+              disabled={!duration || duration <= 0}
               onChange={handleSeek}
               className="w-full h-2 bg-[#282828] accent-[#1ed760] rounded-full cursor-pointer"
             />

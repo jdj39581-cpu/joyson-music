@@ -658,6 +658,11 @@ app.get('/api/candidate-videos', async (req, res) => {
       rateLimited: Boolean(result.rateLimited),
       resetAt: result.resetAt || null,
       retryAfterSeconds: result.retryAfterSeconds || 0,
+      candidatesFound: typeof result.candidatesFound === 'number' ? result.candidatesFound : (result.videoIds?.length || 0),
+      verifiedCount: typeof result.verifiedCount === 'number' ? result.verifiedCount : (result.videoIds?.length || 0),
+      rejectedCount: typeof result.rejectedCount === 'number' ? result.rejectedCount : 0,
+      cacheStatus: result.cacheStatus || (result.cached ? 'hit' : 'miss'),
+      validationResult: result.validationResult || (result.available ? 'verified' : 'unknown'),
       reason: result.reason || null,
       message: result.message || null
     });

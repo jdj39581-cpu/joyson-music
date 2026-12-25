@@ -1747,7 +1747,7 @@ function setBoundedMap(map, key, val) {
 async function verifyEmbeddableYouTubeVideos(videoIds, apiKey) {
   const cleanIds = [...new Set((videoIds || []).filter(id => YT_ID_REGEX.test(String(id || '')) && !isVideoRejected(id)))].slice(0, 10);
   if (cleanIds.length === 0 || !apiKey || isYouTubeCircuitOpen()) {
-    return cleanIds;
+    return { verifiedIds: cleanIds, rejectedCount: 0, skippedVerification: true };
   }
   try {
     const res = await axios.get('https://www.googleapis.com/youtube/v3/videos', {
@@ -1759,7 +1759,7 @@ async function verifyEmbeddableYouTubeVideos(videoIds, apiKey) {
       timeout: 3500
     });
     const items = Array.isArray(res.data?.items) ? res.data.items : [];
-    const verified = items
+    const verifiedIds = items
       .filter(it => {
         const status = it?.status || {};
         if (status.embeddable === false) return false;
@@ -1770,10 +1770,14 @@ async function verifyEmbeddableYouTubeVideos(videoIds, apiKey) {
         return true;
       })
       .map(it => it.id);
-    return verified.length > 0 ? verified : [];
+    return {
+      verifiedIds,
+      rejectedCount: Math.max(0, cleanIds.length - verifiedIds.length),
+      skippedVerification: false
+    };
   } catch (err) {
     recordYouTubeCircuitTrip(classifyYouTubeApiError(err));
-    return cleanIds;
+    return { verifiedIds: cleanIds, rejectedCount: 0, skippedVerification: true };
   }
 }
 
@@ -2074,6 +2078,24 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
 async function getCandidateVideoIds(title, artist = '') {
   const cleanTitle = (title || '').trim();
   const cleanArtist = (artist || '').trim();
+  if (!cleanTitle) {
+    return {
+      videoIds: [],
+      videoId: null,
+      available: false,
+      cached: false,
+      quotaExceeded: false,
+      dailyQuotaExceeded: false,
+      rateLimited: false,
+      candidatesFound: 0,
+      verifiedCount: 0,
+      rejectedCount: 0,
+      cacheStatus: 'bypass',
+      validationResult: 'empty_query',
+      reason: 'EMPTY_QUERY',
+      message: 'Track title is required.'
+    };
+  }
   const cacheKey = buildVideoCacheKey(cleanTitle, cleanArtist);
 
   // ALWAYS preserve & serve valid cached video IDs even when quota circuit breaker is open!
@@ -2087,6 +2109,11 @@ async function getCandidateVideoIds(title, artist = '') {
       quotaExceeded: false,
       dailyQuotaExceeded: false,
       rateLimited: false,
+      candidatesFound: cachedIds.length,
+      verifiedCount: cachedIds.length,
+      rejectedCount: 0,
+      cacheStatus: 'hit',
+      validationResult: 'cached_valid',
       reason: null,
       message: null
     };
@@ -2103,27 +2130,46 @@ async function getCandidateVideoIds(title, artist = '') {
     const apiResult = await callYouTubeDataApiSearch(q, 5);
 
     if (!apiResult.available) {
+      const valResult = apiResult.reason === 'YOUTUBE_API_KEY_MISSING'
+        ? 'api_key_missing'
+        : apiResult.dailyQuotaExceeded
+          ? 'quota_exceeded'
+          : apiResult.rateLimited
+            ? 'rate_limited'
+            : 'api_error';
       return {
         videoIds: [],
         videoId: null,
         available: false,
+        cached: false,
         quotaExceeded: Boolean(apiResult.quotaExceeded),
         dailyQuotaExceeded: Boolean(apiResult.dailyQuotaExceeded),
         rateLimited: Boolean(apiResult.rateLimited),
         resetAt: apiResult.resetAt || null,
         retryAfterSeconds: apiResult.retryAfterSeconds || 0,
+        candidatesFound: 0,
+        verifiedCount: 0,
+        rejectedCount: 0,
+        cacheStatus: 'miss',
+        validationResult: valResult,
         reason: apiResult.reason,
         message: apiResult.message
       };
     }
 
-    const rawIds = apiResult.items
-      .map(it => it.id.videoId)
-      .filter(id => id && !isVideoRejected(id))
-      .slice(0, 5);
+    const searchItems = apiResult.items.map(it => it.id.videoId).filter(Boolean).slice(0, 5);
+    const rawIds = searchItems.filter(id => !isVideoRejected(id));
+    const preRejectedCount = searchItems.length - rawIds.length;
     const apiKey = process.env.YOUTUBE_API_KEY?.trim();
-    const verifiedIds = await verifyEmbeddableYouTubeVideos(rawIds, apiKey);
+    const verification = await verifyEmbeddableYouTubeVideos(rawIds, apiKey);
+    const verifiedIds = Array.isArray(verification) ? verification : (verification.verifiedIds || []);
+    const verifyRejectedCount = Array.isArray(verification) ? Math.max(0, rawIds.length - verifiedIds.length) : (verification.rejectedCount || 0);
+    const totalRejected = preRejectedCount + verifyRejectedCount;
     const savedIds = verifiedIds.length > 0 ? saveCachedVideoIds(cleanTitle, cleanArtist, verifiedIds) : [];
+
+    const validationResult = savedIds.length > 0
+      ? (verification.skippedVerification ? 'unverified_api_fallback' : 'verified')
+      : (searchItems.length > 0 ? 'all_rejected_unembeddable_or_short' : 'no_results');
 
     return {
       videoIds: savedIds,
@@ -2133,8 +2179,15 @@ async function getCandidateVideoIds(title, artist = '') {
       quotaExceeded: false,
       dailyQuotaExceeded: false,
       rateLimited: false,
+      candidatesFound: searchItems.length,
+      verifiedCount: savedIds.length,
+      rejectedCount: totalRejected,
+      cacheStatus: 'miss',
+      validationResult,
       reason: savedIds.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
-      message: savedIds.length > 0 ? null : 'No playable embeddable YouTube videos were found for this track.'
+      message: savedIds.length > 0 ? null : (searchItems.length > 0
+        ? `Found ${searchItems.length} YouTube video(s), but none passed embeddability/duration verification.`
+        : 'No playable embeddable YouTube videos were found for this track.')
     };
   })();
 

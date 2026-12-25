@@ -381,6 +381,49 @@ test('Permanent playback reliability: daily PT quota reset vs 429, persistent di
   assert.ok(playerSrc.includes('/api/candidate-videos/invalidate'));
   assert.ok(playerSrc.includes('Trying alternate official YouTube video...'));
   assert.ok(playerSrc.includes('pendingYtLoadRef'));
+  assert.ok(playerSrc.includes('activePlayRequestIdRef'));
+  assert.ok(playerSrc.includes('currentYtPlayReqIdRef'));
+  assert.ok(playerSrc.includes('currentAudioPlayReqIdRef'));
+  assert.ok(playerSrc.includes('isCurrentAudioEvent'));
+  assert.ok(playerSrc.includes('tryLoadUntriedYouTubeCandidate'));
+  assert.ok(playerSrc.includes('sync_throw_rotating'));
+  assert.ok(playerSrc.includes('onError: (event)'));
+  assert.ok(playerSrc.includes('event?.data'));
+  assert.ok(playerSrc.includes('Playback Diagnostics'));
+  assert.ok(playerSrc.includes('onLoadedMetadata'));
+  assert.ok(playerSrc.includes('onDurationChange'));
   assert.ok(playerSrc.includes('activePlaybackEngine === "youtube" && /quota/i.test(playbackStatusMessage)'));
   assert.ok(!playerSrc.includes('{track.duration || "3:30"}'));
+  assert.ok(!playerSrc.includes('return 210;'));
+  assert.ok(!playerSrc.includes('duration || 210'));
+
+  // 10. /api/candidate-videos returns structured diagnostics (zero secrets!)
+  // First verify previously-invalidated IDs are blocked from re-selection and reported honestly
+  resetYouTubeQuotaCircuit();
+  apiSearchMode = 'ok';
+  const rejDiagRes = await fetch(`${baseUrl}/api/candidate-videos?title=${encodeURIComponent("Let's Nacho")}&artist=${encodeURIComponent('Nucleya, Benny Dayal, Badshah')}`);
+  const rejDiagJson = await rejDiagRes.json();
+  assert.equal(rejDiagRes.status, 200);
+  assert.equal(rejDiagJson.candidatesFound, 2);
+  assert.equal(rejDiagJson.verifiedCount, 0);
+  assert.equal(rejDiagJson.rejectedCount, 2);
+  assert.equal(rejDiagJson.cacheStatus, 'miss');
+  assert.equal(rejDiagJson.validationResult, 'all_rejected_unembeddable_or_short');
+
+  // Then clear caches/rejections and verify miss -> hit diagnostics cleanly
+  clearVideoCache({ removeDiskFile: true });
+  const diagRes = await fetch(`${baseUrl}/api/candidate-videos?title=${encodeURIComponent("Let's Nacho")}&artist=${encodeURIComponent('Nucleya, Benny Dayal, Badshah')}`);
+  const diagJson = await diagRes.json();
+  assert.equal(diagRes.status, 200);
+  assert.equal(diagJson.candidatesFound, 2);
+  assert.equal(diagJson.verifiedCount, 2);
+  assert.equal(diagJson.rejectedCount, 0);
+  assert.equal(diagJson.cacheStatus, 'miss');
+  assert.equal(diagJson.validationResult, 'verified');
+  assert.ok(!JSON.stringify(diagJson).includes('test_yt_persistent_key'), 'Never leak API keys in diagnostics');
+
+  const hitRes = await fetch(`${baseUrl}/api/candidate-videos?title=${encodeURIComponent("Let's Nacho")}&artist=${encodeURIComponent('Nucleya, Benny Dayal, Badshah')}`);
+  const hitJson = await hitRes.json();
+  assert.equal(hitJson.cacheStatus, 'hit');
+  assert.equal(hitJson.validationResult, 'cached_valid');
 });
