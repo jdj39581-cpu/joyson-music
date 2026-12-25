@@ -13,6 +13,7 @@ const {
   analyzeMoodAndRecommend,
   getMoreTracks,
   getCandidateVideoIds,
+  getYouTubeQuotaStatus,
   fetchRealTrackAudio,
   fetchTrackLyrics,
   searchUniversalMusicCatalog
@@ -605,12 +606,17 @@ app.get('/api/track-audio', async (req, res) => {
 
 app.get('/api/youtube/config', (req, res) => {
   const enabled = Boolean(process.env.YOUTUBE_API_KEY?.trim());
+  const quota = getYouTubeQuotaStatus();
   res.json({
     enabled,
     provider: 'youtube_data_api_v3',
-    message: enabled
-      ? 'Official YouTube Data API v3 search enabled.'
-      : 'YOUTUBE_API_KEY is not configured. Using iTunes audio previews and manual YouTube links.'
+    quotaExceeded: quota.quotaExceeded,
+    retryAfterSeconds: quota.retryAfterSeconds,
+    message: !enabled
+      ? 'YOUTUBE_API_KEY is not configured. Paste a YouTube URL or use available preview audio.'
+      : quota.quotaExceeded
+        ? 'YouTube Data API quota exceeded. Cached videos remain playable and you can paste a YouTube URL.'
+        : 'Official YouTube Data API v3 search enabled.'
   });
 });
 
@@ -625,6 +631,7 @@ app.get('/api/candidate-videos', async (req, res) => {
         videoIds: result,
         videoId: result[0] || null,
         available: result.length > 0,
+        quotaExceeded: false,
         reason: result.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
         message: null
       });
@@ -633,6 +640,8 @@ app.get('/api/candidate-videos', async (req, res) => {
       videoIds: result.videoIds || [],
       videoId: result.videoId || null,
       available: Boolean(result.available),
+      cached: Boolean(result.cached),
+      quotaExceeded: Boolean(result.quotaExceeded),
       reason: result.reason || null,
       message: result.message || null
     });
@@ -642,6 +651,7 @@ app.get('/api/candidate-videos', async (req, res) => {
       videoIds: [],
       videoId: null,
       available: false,
+      quotaExceeded: false,
       reason: 'YOUTUBE_API_ERROR',
       message: 'YouTube Data API search failed.'
     });

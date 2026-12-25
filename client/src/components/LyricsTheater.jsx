@@ -58,7 +58,9 @@ export default function LyricsTheater({
   isFullscreen,
   onToggleFullscreen,
   onClose,
-  onReportIncorrectLyrics = null
+  onReportIncorrectLyrics = null,
+  onSelectLyricsLanguage = null,
+  selectedLyricsLanguage = null
 }) {
   const containerRef = useRef(null);
   const fullscreenContainerRef = useRef(null);
@@ -264,6 +266,30 @@ export default function LyricsTheater({
           <p className="text-xs text-slate-400 leading-relaxed">
             {lyricsState?.message || "Synchronized lyrics could not be found for this track."}
           </p>
+          {lyricsState?.ambiguityDetected && onSelectLyricsLanguage && (
+            <div className="pt-3 flex flex-wrap items-center justify-center gap-2">
+              {(Array.isArray(lyricsState.availableLanguages) && lyricsState.availableLanguages.length > 0
+                ? lyricsState.availableLanguages
+                : [
+                    { language: "hindi", label: "Hindi (Devanagari)" },
+                    { language: "english", label: "English / Romanized" },
+                    { language: "kannada", label: "Kannada" },
+                    { language: "tamil", label: "Tamil" },
+                    { language: "telugu", label: "Telugu" },
+                    { language: "malayalam", label: "Malayalam" }
+                  ]
+              ).map(opt => (
+                <button
+                  key={opt.language}
+                  type="button"
+                  onClick={() => onSelectLyricsLanguage(opt.language)}
+                  className="px-3 py-1.5 rounded-full bg-cyan-500/20 hover:bg-cyan-400 hover:text-slate-950 border border-cyan-400/40 text-cyan-100 text-xs font-bold transition-all"
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -318,6 +344,11 @@ export default function LyricsTheater({
                 ) : (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-slate-300 font-bold">
                     Lyrics unavailable
+                  </span>
+                )}
+                {selectedLyricsLanguage && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-200 border border-blue-400/30 font-bold capitalize">
+                    Language: {selectedLyricsLanguage}
                   </span>
                 )}
               </div>

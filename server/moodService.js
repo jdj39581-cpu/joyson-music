@@ -1365,9 +1365,98 @@ async function searchLiveMusicCatalog(query, country = 'IN', limit = 40) {
   }
 }
 
+// YouTube Data API v3 caches & quota circuit breaker (saves 100-unit searches!)
+const YT_VIDEO_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const YT_SEARCH_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const YT_QUOTA_COOLDOWN_MS = 15 * 60 * 1000; // 15 min circuit breaker after quotaExceeded
+const MAX_YT_CACHE_ENTRIES = 500;
+const ytSearchCache = new Map();
+const inFlightVideoLookups = new Map();
+const inFlightSearchLookups = new Map();
+let youtubeQuotaCircuitUntil = 0;
+
+function getYouTubeQuotaStatus() {
+  const now = Date.now();
+  const quotaExceeded = youtubeQuotaCircuitUntil > now;
+  return {
+    quotaExceeded,
+    retryAfterSeconds: quotaExceeded ? Math.ceil((youtubeQuotaCircuitUntil - now) / 1000) : 0
+  };
+}
+
+function resetYouTubeQuotaCircuit() {
+  youtubeQuotaCircuitUntil = 0;
+}
+
+function clearVideoCache() {
+  candidateVideoCache.clear();
+  ytSearchCache.clear();
+  inFlightVideoLookups.clear();
+  inFlightSearchLookups.clear();
+  youtubeQuotaCircuitUntil = 0;
+}
+
+function parseIsoDurationToSeconds(iso) {
+  const m = String(iso || '').match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/i);
+  if (!m) return null;
+  const h = parseInt(m[1] || '0', 10);
+  const min = parseInt(m[2] || '0', 10);
+  const s = parseInt(m[3] || '0', 10);
+  return h * 3600 + min * 60 + s;
+}
+
+function setBoundedMap(map, key, val) {
+  if (map.size >= MAX_YT_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
+/**
+ * Verify resolved YouTube videos are embeddable and playable via official videos.list (1 quota unit per batch)
+ */
+async function verifyEmbeddableYouTubeVideos(videoIds, apiKey) {
+  const cleanIds = [...new Set((videoIds || []).filter(Boolean))].slice(0, 10);
+  if (cleanIds.length === 0 || !apiKey || youtubeQuotaCircuitUntil > Date.now()) {
+    return cleanIds;
+  }
+  try {
+    const res = await axios.get('https://www.googleapis.com/youtube/v3/videos', {
+      params: {
+        part: 'status,contentDetails',
+        id: cleanIds.join(','),
+        key: apiKey
+      },
+      timeout: 3500
+    });
+    const items = Array.isArray(res.data?.items) ? res.data.items : [];
+    const verified = items
+      .filter(it => {
+        const status = it?.status || {};
+        if (status.embeddable === false) return false;
+        if (status.uploadStatus && status.uploadStatus !== 'processed') return false;
+        if (status.privacyStatus && status.privacyStatus === 'private') return false;
+        const dur = parseIsoDurationToSeconds(it?.contentDetails?.duration);
+        if (dur !== null && dur < 30) return false;
+        return true;
+      })
+      .map(it => it.id);
+    return verified.length > 0 ? verified : [];
+  } catch (err) {
+    const status = err.response?.status;
+    const apiErr = err.response?.data?.error;
+    const reasons = (apiErr?.errors || []).map(e => String(e.reason || '').toLowerCase());
+    if (status === 429 || reasons.some(r => r.includes('quota') || r.includes('limitexceeded'))) {
+      youtubeQuotaCircuitUntil = Date.now() + YT_QUOTA_COOLDOWN_MS;
+    }
+    return cleanIds;
+  }
+}
+
 /**
  * Official YouTube Data API v3 Search (Zero HTML scraping, zero fabricated IDs)
- * Requires process.env.YOUTUBE_API_KEY. Returns honest status on missing key or quota error.
+ * Includes quota circuit breaker, TTL search cache, and in-flight deduplication.
  */
 async function callYouTubeDataApiSearch(query, maxResults = 5) {
   const qClean = (query || '').trim();
@@ -1385,62 +1474,100 @@ async function callYouTubeDataApiSearch(query, maxResults = 5) {
     return {
       available: false,
       reason: 'YOUTUBE_API_KEY_MISSING',
-      message: 'Official YouTube playback requires YOUTUBE_API_KEY on the server. Using available iTunes audio previews instead.',
+      message: 'Official YouTube search requires YOUTUBE_API_KEY on the server. Paste a YouTube URL or use available preview audio.',
       items: []
     };
   }
 
-  try {
-    const res = await axios.get('https://www.googleapis.com/youtube/v3/search', {
-      params: {
-        part: 'snippet',
-        q: qClean,
-        type: 'video',
-        videoEmbeddable: 'true',
-        videoCategoryId: '10',
-        maxResults: Math.min(Math.max(1, Number(maxResults) || 5), 25),
-        key: apiKey
-      },
-      timeout: 4500
-    });
+  const cacheKey = `${qClean.toLowerCase()}::${Math.min(Math.max(1, Number(maxResults) || 5), 25)}`;
+  const cached = ytSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { available: true, reason: null, message: null, items: cached.items, cached: true };
+  }
+  if (cached) ytSearchCache.delete(cacheKey);
 
-    const items = Array.isArray(res.data?.items)
-      ? res.data.items.filter(it => it?.id?.videoId)
-      : [];
-
+  // Circuit breaker: NEVER repeatedly call an exhausted YouTube API!
+  if (youtubeQuotaCircuitUntil > Date.now()) {
+    const mins = Math.max(1, Math.ceil((youtubeQuotaCircuitUntil - Date.now()) / 60000));
     return {
-      available: true,
-      reason: null,
-      message: null,
-      items
+      available: false,
+      reason: 'YOUTUBE_QUOTA_EXCEEDED',
+      quotaExceeded: true,
+      message: `YouTube Data API quota exceeded (paused ~${mins}m). Paste a YouTube video URL to play in full, or use preview audio.`,
+      items: []
     };
-  } catch (err) {
-    const status = err.response?.status;
-    const apiErr = err.response?.data?.error;
-    const reasons = (apiErr?.errors || []).map(e => String(e.reason || '').toLowerCase());
-    const lowerMsg = String(apiErr?.message || err.message || '').toLowerCase();
+  }
 
-    if (
-      status === 429 ||
-      reasons.some(r => r.includes('quota') || r.includes('limitexceeded') || r.includes('ratelimit')) ||
-      lowerMsg.includes('quota')
-    ) {
+  if (inFlightSearchLookups.has(cacheKey)) {
+    return inFlightSearchLookups.get(cacheKey);
+  }
+
+  const reqPromise = (async () => {
+    try {
+      const res = await axios.get('https://www.googleapis.com/youtube/v3/search', {
+        params: {
+          part: 'snippet',
+          q: qClean,
+          type: 'video',
+          videoEmbeddable: 'true',
+          videoCategoryId: '10',
+          maxResults: Math.min(Math.max(1, Number(maxResults) || 5), 25),
+          key: apiKey
+        },
+        timeout: 4500
+      });
+
+      const items = Array.isArray(res.data?.items)
+        ? res.data.items.filter(it => it?.id?.videoId)
+        : [];
+
+      if (items.length > 0) {
+        setBoundedMap(ytSearchCache, cacheKey, { items, expiresAt: Date.now() + YT_SEARCH_CACHE_TTL_MS });
+      }
+
+      return {
+        available: true,
+        reason: null,
+        message: null,
+        items
+      };
+    } catch (err) {
+      const status = err.response?.status;
+      const apiErr = err.response?.data?.error;
+      const reasons = (apiErr?.errors || []).map(e => String(e.reason || '').toLowerCase());
+      const lowerMsg = String(apiErr?.message || err.message || '').toLowerCase();
+
+      if (
+        status === 429 ||
+        reasons.some(r => r.includes('quota') || r.includes('limitexceeded') || r.includes('ratelimit')) ||
+        lowerMsg.includes('quota')
+      ) {
+        youtubeQuotaCircuitUntil = Date.now() + YT_QUOTA_COOLDOWN_MS;
+        return {
+          available: false,
+          reason: 'YOUTUBE_QUOTA_EXCEEDED',
+          quotaExceeded: true,
+          message: 'YouTube Data API quota exceeded. Paste a YouTube video URL to play in full, or use available preview audio.',
+          items: []
+        };
+      }
+
       return {
         available: false,
-        reason: 'YOUTUBE_QUOTA_EXCEEDED',
-        message: 'YouTube Data API quota exceeded. Using available iTunes audio previews until quota resets.',
+        reason: 'YOUTUBE_API_ERROR',
+        message: apiErr?.message
+          ? `YouTube Data API unavailable: ${apiErr.message}`
+          : 'YouTube Data API search is currently unavailable. Paste a YouTube video URL or use available preview audio.',
         items: []
       };
     }
+  })();
 
-    return {
-      available: false,
-      reason: 'YOUTUBE_API_ERROR',
-      message: apiErr?.message
-        ? `YouTube Data API unavailable: ${apiErr.message}`
-        : 'YouTube Data API search is currently unavailable. Using available iTunes audio previews instead.',
-      items: []
-    };
+  inFlightSearchLookups.set(cacheKey, reqPromise);
+  try {
+    return await reqPromise;
+  } finally {
+    inFlightSearchLookups.delete(cacheKey);
   }
 }
 
@@ -1520,16 +1647,18 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
     }
   }
 
-  // 2. Query Apple Music (IN + US) and YouTube in parallel
-  const [itunesInRes, itunesUsRes, ytRes] = await Promise.allSettled([
+  // 2. Query Apple Music (IN + US) in parallel; only query YouTube Data API v3 on demand
+  // (conserves 100-unit daily YouTube search quota for actual playback!)
+  const [itunesInRes, itunesUsRes] = await Promise.allSettled([
     searchLiveMusicCatalog(query, 'IN', 35),
-    searchLiveMusicCatalog(query, 'US', 25),
-    searchYouTubeMusicCatalog(query, 35)
+    searchLiveMusicCatalog(query, 'US', 25)
   ]);
 
   const itunesIn = itunesInRes.status === 'fulfilled' ? itunesInRes.value : [];
   const itunesUs = itunesUsRes.status === 'fulfilled' ? itunesUsRes.value : [];
-  const ytTracks = ytRes.status === 'fulfilled' ? ytRes.value : [];
+  const ytTracks = (itunesIn.length === 0 && itunesUs.length === 0 && youtubeQuotaCircuitUntil <= Date.now())
+    ? await searchYouTubeMusicCatalog(query, 10)
+    : [];
 
   // Cross-match ONLY when title, primary artist, AND version tags agree (never by title alone!)
   const { extractVersionTags } = require('./lyricsService');
@@ -1567,51 +1696,78 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
 }
 
 /**
- * Official YouTube Data API v3 Video ID Lookup (Cached only on successful API responses)
- * Returns { videoIds, videoId, available, reason, message }. Never scrapes YouTube HTML.
+ * Official YouTube Data API v3 Video ID Lookup.
+ * Preserves valid cached video IDs EVEN when quota is exhausted, deduplicates simultaneous lookups,
+ * verifies embeddable playability via videos.list (1 unit), and never scrapes YouTube HTML.
  */
 async function getCandidateVideoIds(title, artist = '') {
   const cleanTitle = (title || '').trim();
   const cleanArtist = (artist || '').trim();
   const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
 
-  if (process.env.YOUTUBE_API_KEY?.trim() && candidateVideoCache.has(cacheKey)) {
-    const cached = candidateVideoCache.get(cacheKey);
+  // ALWAYS preserve & serve valid cached video IDs even when quota circuit breaker is open!
+  const cachedEntry = candidateVideoCache.get(cacheKey);
+  if (cachedEntry && cachedEntry.expiresAt > Date.now() && Array.isArray(cachedEntry.videoIds) && cachedEntry.videoIds.length > 0) {
     return {
-      videoIds: cached,
-      videoId: cached[0] || null,
-      available: cached.length > 0,
-      reason: cached.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
-      message: cached.length > 0 ? null : 'No embeddable YouTube videos were found for this track.'
+      videoIds: cachedEntry.videoIds,
+      videoId: cachedEntry.videoIds[0],
+      available: true,
+      cached: true,
+      reason: null,
+      message: null
     };
   }
+  if (cachedEntry && cachedEntry.expiresAt <= Date.now()) {
+    candidateVideoCache.delete(cacheKey);
+  }
 
-  const primaryArtist = cleanArtist.split(',')[0].split('&')[0].trim();
-  const q = `${cleanTitle} ${primaryArtist} official`.trim();
-  const apiResult = await callYouTubeDataApiSearch(q, 4);
+  // Deduplicate simultaneous searches for the same track
+  if (inFlightVideoLookups.has(cacheKey)) {
+    return inFlightVideoLookups.get(cacheKey);
+  }
 
-  if (!apiResult.available) {
+  const lookupPromise = (async () => {
+    const primaryArtist = cleanArtist.split(',')[0].split('&')[0].trim();
+    const q = `${cleanTitle} ${primaryArtist} official`.trim();
+    const apiResult = await callYouTubeDataApiSearch(q, 5);
+
+    if (!apiResult.available) {
+      return {
+        videoIds: [],
+        videoId: null,
+        available: false,
+        quotaExceeded: Boolean(apiResult.quotaExceeded),
+        reason: apiResult.reason,
+        message: apiResult.message
+      };
+    }
+
+    const rawIds = apiResult.items.map(it => it.id.videoId).filter(Boolean).slice(0, 5);
+    const apiKey = process.env.YOUTUBE_API_KEY?.trim();
+    const ids = await verifyEmbeddableYouTubeVideos(rawIds, apiKey);
+
+    if (ids.length > 0) {
+      setBoundedMap(candidateVideoCache, cacheKey, {
+        videoIds: ids.slice(0, 4),
+        expiresAt: Date.now() + YT_VIDEO_CACHE_TTL_MS
+      });
+    }
+
     return {
-      videoIds: [],
-      videoId: null,
-      available: false,
-      reason: apiResult.reason,
-      message: apiResult.message
+      videoIds: ids.slice(0, 4),
+      videoId: ids[0] || null,
+      available: ids.length > 0,
+      reason: ids.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
+      message: ids.length > 0 ? null : 'No playable embeddable YouTube videos were found for this track.'
     };
-  }
+  })();
 
-  const ids = apiResult.items.map(it => it.id.videoId).filter(Boolean).slice(0, 4);
-  if (ids.length > 0) {
-    candidateVideoCache.set(cacheKey, ids);
+  inFlightVideoLookups.set(cacheKey, lookupPromise);
+  try {
+    return await lookupPromise;
+  } finally {
+    inFlightVideoLookups.delete(cacheKey);
   }
-
-  return {
-    videoIds: ids,
-    videoId: ids[0] || null,
-    available: ids.length > 0,
-    reason: ids.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
-    message: ids.length > 0 ? null : 'No embeddable YouTube videos were found for this track.'
-  };
 }
 
 
@@ -1949,6 +2105,9 @@ module.exports = {
   getMoreTracks,
   fetchRealTrackAudio,
   getCandidateVideoIds,
+  getYouTubeQuotaStatus,
+  resetYouTubeQuotaCircuit,
+  clearVideoCache,
   fetchTrackLyrics,
   searchLiveMusicCatalog,
   searchYouTubeMusicCatalog,

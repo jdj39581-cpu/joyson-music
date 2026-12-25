@@ -537,8 +537,10 @@ export default function Player({
   const [isMuted, setIsMuted] = useState(false);
   const [isRepeat, setIsRepeat] = useState(false);
   const [isShuffle, setIsShuffle] = useState(false);
-  const [activePlaybackEngine, setActivePlaybackEngine] = useState("audio"); // 'youtube' | 'audio'
+  const [activePlaybackEngine, setActivePlaybackEngine] = useState("audio"); // 'youtube' | 'audio' | 'unavailable'
   const [playbackStatusMessage, setPlaybackStatusMessage] = useState("");
+  const [manualYoutubeUrl, setManualYoutubeUrl] = useState("");
+  const [selectedLyricsLanguage, setSelectedLyricsLanguage] = useState(null);
   const [copied, setCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
@@ -1004,6 +1006,13 @@ export default function Player({
     };
   }, []);
 
+  // Reset explicit user lyrics-language choice whenever switching to a different song
+  useEffect(() => {
+    setSelectedLyricsLanguage(null);
+  }, [activeTrack?.title, activeTrack?.artist]);
+
+  const effectiveLyricsLanguage = selectedLyricsLanguage || activeTrack?.language || "";
+
   useEffect(() => {
     if (!activeTrack?.title) {
       if (activeLyricsTimeoutRef.current) clearTimeout(activeLyricsTimeoutRef.current);
@@ -1028,7 +1037,7 @@ export default function Player({
     const durSec = (explicitKnown || hasReliableStringDur)
       ? parseDurationToSeconds(activeTrack.duration, activeTrack.durationSeconds, activeTrack.durationMs)
       : playerLearnedDur;
-    const key = `${activeTrack.title}::${activeTrack.artist || ""}::${activeTrack.album || ""}::${activeTrack.language || ""}::${durSec ? Math.round(durSec / 10) : "any"}`;
+    const key = `${activeTrack.title}::${activeTrack.artist || ""}::${activeTrack.album || ""}::${effectiveLyricsLanguage}::${durSec ? Math.round(durSec / 10) : "any"}`;
 
     // Already loaded OR already fetching this exact track key: do NOT abort or restart it!
     if (loadedLyricsKeyRef.current === key || inFlightLyricsKeyRef.current === key) {
@@ -1061,7 +1070,7 @@ export default function Player({
       artist: activeTrack.artist || "",
       album: activeTrack.album || ""
     });
-    if (activeTrack.language) params.set("language", String(activeTrack.language));
+    if (effectiveLyricsLanguage) params.set("language", String(effectiveLyricsLanguage));
     if (durSec) params.set("duration", String(durSec));
 
     fetch(`/api/lyrics?${params.toString()}`, { signal: controller.signal })
@@ -1088,6 +1097,8 @@ export default function Player({
           synced: Boolean(data.synced),
           instrumental: Boolean(data.instrumental),
           ambiguityDetected: Boolean(data.ambiguityDetected),
+          availableLanguages: Array.isArray(data.availableLanguages) ? data.availableLanguages : [],
+          availableScripts: Array.isArray(data.availableScripts) ? data.availableScripts : [],
           source: data.source || null,
           trackName: data.trackName || activeTrack.title,
           artistName: data.artistName || activeTrack.artist,
@@ -1125,7 +1136,13 @@ export default function Player({
           diagnostics: null
         });
       });
-  }, [activeTrack?.title, activeTrack?.artist, activeTrack?.album, activeTrack?.language, activeTrack?.duration, activeTrack?.durationKnown, isPlaying, duration, activePlaybackEngine]);
+  }, [activeTrack?.title, activeTrack?.artist, activeTrack?.album, effectiveLyricsLanguage, activeTrack?.duration, activeTrack?.durationKnown, isPlaying, duration, activePlaybackEngine]);
+
+  const handleSelectLyricsLanguage = (lang) => {
+    loadedLyricsKeyRef.current = "";
+    inFlightLyricsKeyRef.current = "";
+    setSelectedLyricsLanguage(lang);
+  };
 
   const handleReportIncorrectLyrics = async (reason = "other") => {
     if (!activeTrack?.title) return;
@@ -1308,14 +1325,76 @@ export default function Player({
     await playHtml5Audio(track, ytUnavailableMsg);
   };
 
+  const parseYouTubeVideoId = (input) => {
+    const raw = String(input || "").trim();
+    if (!raw) return null;
+    if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
+    try {
+      const u = new URL(raw);
+      const host = u.hostname.replace(/^www\./i, "").toLowerCase();
+      if (host === "youtu.be") {
+        const seg = u.pathname.replace(/^\//, "").split("/")[0];
+        return /^[a-zA-Z0-9_-]{11}$/.test(seg) ? seg : null;
+      }
+      if (host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com") {
+        const v = u.searchParams.get("v");
+        if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+        const m = u.pathname.match(/^\/(?:embed|shorts|live)\/([a-zA-Z0-9_-]{11})/);
+        if (m) return m[1];
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  const handlePlayManualYouTubeUrl = (e) => {
+    e?.preventDefault();
+    const videoId = parseYouTubeVideoId(manualYoutubeUrl);
+    if (!videoId) {
+      showToast("Please paste a valid YouTube video URL (youtube.com/watch?v=... or youtu.be/...).");
+      return;
+    }
+    if (!ytPlayerRef.current || typeof ytPlayerRef.current.loadVideoById !== "function") {
+      showToast("Official YouTube Player is still loading. Please try again in a second.");
+      return;
+    }
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute("src");
+      audioRef.current.load();
+    }
+    setActivePlaybackEngine("youtube");
+    setPlaybackStatusMessage("");
+    setCurrentTime(0);
+    if (activeTrack) {
+      const updated = {
+        ...activeTrack,
+        youtubeVideoId: videoId,
+        candidateVideoIds: [videoId],
+        youtubeUrl: `https://www.youtube.com/watch?v=${videoId}`
+      };
+      setCurrentTrack(updated);
+      setTracks(prev => prev.map(t => (trackMatchesRef(t, activeTrack) ? updated : t)));
+    }
+    try {
+      ytPlayerRef.current.loadVideoById(videoId);
+      ytPlayerRef.current.playVideo();
+      setIsPlaying(true);
+      setManualYoutubeUrl("");
+      backgroundAudioKeepAlive.start();
+      showToast("Playing full video via official YouTube Player.");
+    } catch (err) {
+      showToast("Could not load that YouTube video in the embedded player.");
+    }
+  };
+
   const playHtml5Audio = async (track, fallbackReason = "") => {
     if (!track) {
+      setActivePlaybackEngine('unavailable');
       setIsPlaying(false);
       backgroundAudioKeepAlive.stop();
       return;
     }
 
-    setActivePlaybackEngine('audio');
     let audioUrl = track.previewUrl;
     if (!audioUrl) {
       try {
@@ -1328,6 +1407,7 @@ export default function Player({
     }
 
     if (audioRef.current && audioUrl) {
+      setActivePlaybackEngine('audio');
       audioRef.current.src = audioUrl;
       audioRef.current.currentTime = 0;
       audioRef.current.volume = isMuted ? 0 : volume;
@@ -1335,26 +1415,29 @@ export default function Player({
       try {
         await audioRef.current.play();
         setIsPlaying(true);
-        setPlaybackStatusMessage(fallbackReason || "Playing 30s iTunes preview audio.");
+        const previewNote = "Preview only — 15/30 seconds (iTunes). Use 'Open full song on YouTube' or paste a YouTube URL for full playback.";
+        setPlaybackStatusMessage(fallbackReason ? `${fallbackReason} ${previewNote}` : previewNote);
         backgroundAudioKeepAlive.start();
         if (!wakeLockSentinelRef.current && 'wakeLock' in navigator) {
           requestWakeLock();
         }
       } catch (err) {
+        setActivePlaybackEngine('unavailable');
         setIsPlaying(false);
         setCurrentTime(0);
         backgroundAudioKeepAlive.stop();
-        const msg = `Could not play audio preview for "${track.title}". Press Play to retry or open an external link.`;
+        const msg = `Could not play preview for "${track.title}". Open full song on YouTube or paste a YouTube URL.`;
         setPlaybackStatusMessage(msg);
         showToast(msg);
       }
     } else {
+      setActivePlaybackEngine('unavailable');
       setIsPlaying(false);
       setCurrentTime(0);
       backgroundAudioKeepAlive.stop();
       const msg = fallbackReason
-        ? `${fallbackReason} No iTunes audio preview was found for "${track.title}".`
-        : `No playable audio preview is available for "${track.title}".`;
+        ? `${fallbackReason} No preview audio was found for "${track.title}".`
+        : `Playback unavailable for "${track.title}". Open full song on YouTube or paste a YouTube URL.`;
       setPlaybackStatusMessage(msg);
       showToast(msg);
     }
@@ -1695,8 +1778,18 @@ export default function Player({
                 <YouTubeIcon className="w-4 h-4 text-rose-500" />
                 <span>Official YouTube Player</span>
               </span>
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-slate-200 font-bold">
-                {activePlaybackEngine === "youtube" ? "Active: YouTube Embed" : "Active: iTunes Audio Preview"}
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                activePlaybackEngine === "youtube"
+                  ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/30"
+                  : activePlaybackEngine === "audio"
+                    ? "bg-amber-500/20 text-amber-200 border border-amber-400/30"
+                    : "bg-rose-500/20 text-rose-200 border border-rose-400/30"
+              }`}>
+                {activePlaybackEngine === "youtube"
+                  ? "Full-length: YouTube Embed"
+                  : activePlaybackEngine === "audio"
+                    ? `Preview only — ${duration && duration <= 35 ? `${Math.round(duration)}s` : "15/30 seconds"}`
+                    : "Playback unavailable"}
               </span>
             </div>
             <p className="text-sm font-bold text-white truncate">
@@ -1712,29 +1805,45 @@ export default function Player({
               </div>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {activeTrack?.youtubeUrl && (
+          <div className="space-y-2">
+            <form onSubmit={handlePlayManualYouTubeUrl} className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+              <input
+                type="text"
+                value={manualYoutubeUrl}
+                onChange={(e) => setManualYoutubeUrl(e.target.value)}
+                placeholder="Paste YouTube video URL to play full song..."
+                className="flex-1 min-w-[160px] px-3 py-1.5 rounded-full bg-[#070b14] border border-white/15 focus:border-cyan-400 text-[11px] text-white placeholder-slate-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!manualYoutubeUrl.trim()}
+                className="px-3 py-1.5 rounded-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-extrabold text-[11px] flex-shrink-0 transition-all"
+              >
+                Play URL
+              </button>
+            </form>
+            <div className="flex flex-wrap items-center gap-2">
               <a
-                href={activeTrack.youtubeUrl}
+                href={activeTrack?.youtubeUrl || `https://www.youtube.com/results?search_query=${encodeURIComponent(`${activeTrack?.title || ""} ${activeTrack?.artist || ""}`.trim())}`}
                 target="_blank"
                 rel="noreferrer"
                 className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white inline-flex items-center gap-1.5 transition-all"
               >
                 <ExternalLink className="w-3 h-3 text-rose-400" />
-                <span>Open on YouTube</span>
+                <span>Open full song on YouTube</span>
               </a>
-            )}
-            {activeTrack?.appleMusicUrl && (
-              <a
-                href={activeTrack.appleMusicUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white inline-flex items-center gap-1.5 transition-all"
-              >
-                <ExternalLink className="w-3 h-3 text-cyan-300" />
-                <span>Apple Music</span>
-              </a>
-            )}
+              {activeTrack?.appleMusicUrl && (
+                <a
+                  href={activeTrack.appleMusicUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white inline-flex items-center gap-1.5 transition-all"
+                >
+                  <ExternalLink className="w-3 h-3 text-cyan-300" />
+                  <span>Apple Music</span>
+                </a>
+              )}
+            </div>
           </div>
         </div>
       </section>
@@ -1875,6 +1984,8 @@ export default function Player({
           onToggleFullscreen={() => setIsLyricsFullscreen(prev => !prev)}
           onClose={() => setShowLyrics(false)}
           onReportIncorrectLyrics={handleReportIncorrectLyrics}
+          onSelectLyricsLanguage={handleSelectLyricsLanguage}
+          selectedLyricsLanguage={selectedLyricsLanguage}
         />
       )}
 
@@ -2507,7 +2618,12 @@ export default function Player({
             />
             <div className="min-w-0 flex-1">
               <p className="text-xs font-bold text-white truncate">{activeTrack.title}</p>
-              <p className="text-[11px] text-cyan-200/70 truncate">{activeTrack.artist}</p>
+              <p className="text-[11px] text-cyan-200/70 truncate">
+                {activeTrack.artist}
+                {activePlaybackEngine === "audio" && (
+                  <span className="text-amber-300 font-semibold"> • Preview only ({duration && duration <= 35 ? `${Math.round(duration)}s` : "15/30s"})</span>
+                )}
+              </p>
             </div>
           </div>
 
@@ -2579,6 +2695,15 @@ export default function Player({
               <div className="min-w-0 flex-1 pr-3">
                 <h3 className="text-xl font-bold text-white truncate">{activeTrack.title}</h3>
                 <p className="text-sm text-cyan-200/75 truncate">{activeTrack.artist}</p>
+                <p className="text-[11px] mt-1 font-semibold">
+                  {activePlaybackEngine === "youtube" ? (
+                    <span className="text-emerald-300">Full-length YouTube playback</span>
+                  ) : activePlaybackEngine === "audio" ? (
+                    <span className="text-amber-300">Preview only — {duration && duration <= 35 ? `${Math.round(duration)}s` : "15/30 seconds"} (iTunes)</span>
+                  ) : (
+                    <span className="text-rose-300">Playback unavailable — open full song on YouTube</span>
+                  )}
+                </p>
               </div>
               <button
                 onClick={() => toggleLike(activeTrack)}

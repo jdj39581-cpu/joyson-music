@@ -543,13 +543,26 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null, ta
 
   if (ranked.length === 0) return { result: null, hadNetworkError, searchQueries, ambiguityDetected: false };
 
+const SCRIPT_TO_LANGUAGE_OPTION = {
+  devanagari: { language: 'hindi', label: 'Hindi (Devanagari)', script: 'devanagari' },
+  latin: { language: 'english', label: 'English / Romanized (Latin)', script: 'latin' },
+  kannada: { language: 'kannada', label: 'Kannada', script: 'kannada' },
+  tamil: { language: 'tamil', label: 'Tamil', script: 'tamil' },
+  telugu: { language: 'telugu', label: 'Telugu', script: 'telugu' },
+  malayalam: { language: 'malayalam', label: 'Malayalam', script: 'malayalam' },
+  gurmukhi: { language: 'punjabi', label: 'Punjabi (Gurmukhi)', script: 'gurmukhi' }
+};
+
   // Ambiguity protection: if language is unknown and top candidates contain conflicting Indic/non-Latin scripts
-  // within 25 points of each other, honestly report Lyrics unavailable instead of guessing wrong!
+  // within 25 points of each other, honestly report Lyrics unavailable and return selectable language options!
   const bestEntry = ranked[0];
   if (!expectedScript) {
     const closeContenders = ranked.filter(x => x.score >= bestEntry.score - 25 && x.script !== 'unknown');
-    const distinctScripts = new Set(closeContenders.map(x => x.script));
-    if (distinctScripts.size >= 2) {
+    const distinctScripts = [...new Set(closeContenders.map(x => x.script))];
+    if (distinctScripts.length >= 2) {
+      const availableLanguages = distinctScripts.map(
+        s => SCRIPT_TO_LANGUAGE_OPTION[s] || { language: s, label: s.charAt(0).toUpperCase() + s.slice(1), script: s }
+      );
       return {
         hadNetworkError: false,
         searchQueries,
@@ -559,13 +572,15 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null, ta
           synced: false,
           instrumental: false,
           ambiguityDetected: true,
-          source: null,
+          availableScripts: distinctScripts,
+          availableLanguages,
+          source: 'LRCLIB',
           trackName: title,
           artistName: artist,
           lyrics: [],
           variants: [],
           plainLines: [],
-          message: `Lyrics unavailable: multiple versions in different scripts (${[...distinctScripts].join(', ')}) match this song. Confirm the language version to avoid wrong lyrics.`
+          message: `Lyrics unavailable — multiple versions found in different scripts (${distinctScripts.join(', ')}). Choose your preferred language below to load accurate lyrics.`
         }
       };
     }
