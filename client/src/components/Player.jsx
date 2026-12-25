@@ -830,18 +830,25 @@ export default function Player({
   }, [isPlaying, currentTime, currentTrackIndex, isMuted, activePlaybackEngine]);
 
   useEffect(() => {
-    // Preserve tracks cleanly without losing legitimate remixes or distinct versions
-    const seen = new Set();
-    const unique = (initialTracks || []).filter((t, idx) => {
-      if (!t || !t.title) return false;
-      const k = `${(t.title || '').toLowerCase()}_${(t.artist || '').toLowerCase()}_${t.uri || t.id || idx}`;
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
+    // Preserve EVERY imported Spotify track (including intentional duplicates).
+    // For generated/custom playlists, avoid dropping legitimate remixes or distinct versions.
+    const isSpotifyPl = Boolean(playlist?.isSpotify || playlist?.id?.startsWith('spotify_'));
+    let nextTracks;
+    if (isSpotifyPl) {
+      nextTracks = (initialTracks || []).filter(t => t && t.title);
+    } else {
+      const seen = new Set();
+      nextTracks = (initialTracks || []).filter((t, idx) => {
+        if (!t || !t.title) return false;
+        const k = `${(t.title || '').toLowerCase()}_${(t.artist || '').toLowerCase()}_${t.uri || t.id || idx}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+    }
 
-    setTracks(unique);
-    const firstTrack = unique[0] || null;
+    setTracks(nextTracks);
+    const firstTrack = nextTracks[0] || null;
     setCurrentTrack(firstTrack);
     setCurrentTrackIndex(0);
     setCurrentTime(0);
@@ -852,13 +859,14 @@ export default function Player({
       setIsPlaying(false);
       if (audioRef.current) {
         audioRef.current.pause();
-        audioRef.current.src = "";
+        audioRef.current.removeAttribute("src");
+        audioRef.current.load();
       }
       if (ytPlayerRef.current && typeof ytPlayerRef.current.stopVideo === 'function') {
         try { ytPlayerRef.current.stopVideo(); } catch (e) {}
       }
-    } else if (unique.length > 0) {
-      const firstPlayable = unique.find(t => !t.unavailable) || unique[0];
+    } else if (nextTracks.length > 0) {
+      const firstPlayable = nextTracks.find(t => !t.unavailable) || nextTracks[0];
       playTrack(firstPlayable);
     }
   }, [playlist, initialTracks]);
@@ -973,8 +981,15 @@ export default function Player({
       return;
     }
 
-    const durSec = parseDurationToSeconds(activeTrack.duration, activeTrack.durationSeconds, activeTrack.durationMs);
-    const key = `${activeTrack.title}::${activeTrack.artist || ""}::${durSec}`;
+    const hasKnownDuration = Boolean(
+      (typeof activeTrack.durationSeconds === "number" && activeTrack.durationSeconds > 5) ||
+      (typeof activeTrack.durationMs === "number" && activeTrack.durationMs > 5000) ||
+      (typeof activeTrack.duration === "string" && /^\d{1,2}:\d{2}$/.test(activeTrack.duration.trim()))
+    );
+    const durSec = hasKnownDuration
+      ? parseDurationToSeconds(activeTrack.duration, activeTrack.durationSeconds, activeTrack.durationMs)
+      : null;
+    const key = `${activeTrack.title}::${activeTrack.artist || ""}::${activeTrack.album || ""}::${durSec || "any"}`;
     if (activeLyricsTrackKeyRef.current === key) return;
     activeLyricsTrackKeyRef.current = key;
 
@@ -986,9 +1001,9 @@ export default function Player({
     const params = new URLSearchParams({
       title: activeTrack.title,
       artist: activeTrack.artist || "",
-      album: activeTrack.album || "",
-      duration: String(durSec)
+      album: activeTrack.album || ""
     });
+    if (durSec) params.set("duration", String(durSec));
 
     fetch(`/api/lyrics?${params.toString()}`)
       .then(res => res.json())
@@ -1024,7 +1039,7 @@ export default function Player({
       });
 
     return () => { cancelled = true; };
-  }, [activeTrack?.title, activeTrack?.artist, activeTrack?.duration]);
+  }, [activeTrack?.title, activeTrack?.artist, activeTrack?.album, activeTrack?.duration]);
 
   const handleSelectLyricVariant = (variantIdx) => {
     setActiveVariantIndex(variantIdx);
@@ -1789,7 +1804,21 @@ export default function Player({
               {playlist?.owner || "AuraBeat Player"}
             </span>
             <span>•</span>
-            <span className="font-semibold text-cyan-200">{displayedList.length} songs</span>
+            <span className="font-semibold text-cyan-200">
+              {playlist?.isSpotify ? (
+                playlist?.sourceTrackCount && playlist.sourceTrackCount > tracks.length
+                  ? `${tracks.length} imported of ${playlist.sourceTrackCount} total`
+                  : `${tracks.length} imported`
+              ) : (
+                `${tracks.length} songs`
+              )}
+              {(selectedCategory !== "all" || showLikedOnly || filterQuery.trim()) && (
+                <span className="text-slate-300 font-normal"> • {displayedList.length} shown</span>
+              )}
+              {playlist?.duplicateCount > 0 && (
+                <span className="text-slate-400 font-normal"> ({playlist.duplicateCount} dup)</span>
+              )}
+            </span>
             <span>•</span>
             <span className="text-[#1ed760] font-semibold">{energy || "High Bitrate Audio"}</span>
             {spotifyUrl && (

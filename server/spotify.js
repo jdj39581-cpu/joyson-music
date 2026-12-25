@@ -235,6 +235,8 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
 
   const rawTrackList = entity?.trackList || [];
   const title = entity?.name || oembed?.title || 'Spotify Playlist';
+
+  // Only enrich the first 15 tracks with iTunes artwork in parallel (for speed); ALL tracks are preserved below.
   const resolvedArtworks = new Array(rawTrackList.length).fill(coverImage);
   const topTracks = rawTrackList.slice(0, 15);
 
@@ -286,14 +288,78 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
     };
   });
 
-  const partial = tracks.length === 0;
+  // Count exact unique vs duplicate tracks WITHOUT dropping any imported playlist entry
+  const uniqueKeys = new Set();
+  for (const t of tracks) {
+    const key = t.id || t.uri || `${(t.title || '').toLowerCase()}::${(t.artist || '').toLowerCase()}`;
+    uniqueKeys.add(key);
+  }
+  const uniqueTrackCount = uniqueKeys.size;
+  const duplicateCount = tracks.length - uniqueTrackCount;
+
+  // Detect real source total count from public metadata (never fabricate or scrape private APIs)
+  let sourceTrackCount = null;
+  const entityTotalCandidates = [
+    entity?.total,
+    entity?.trackCount,
+    entity?.tracksCount,
+    entity?.tracks?.total,
+    entity?.stats?.trackCount
+  ];
+  for (const c of entityTotalCandidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c >= tracks.length) {
+      sourceTrackCount = c;
+      break;
+    }
+  }
+
+  // Spotify's public embed caps trackList at 100 tracks; read public Open Graph meta description to check real total count
+  if (sourceTrackCount === null && tracks.length >= 100) {
+    try {
+      const pageRes = await axios.get(canonicalUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; AuraBeatBot/1.0)'
+        },
+        timeout: 4000
+      });
+      if (typeof pageRes?.data === 'string') {
+        const metaMatch = pageRes.data.match(/(?:property=["']og:description["']|name=["']description["'])[^>]*content=["']([^"']+)["']/i);
+        const desc = metaMatch?.[1] || '';
+        const countMatch = desc.match(/(\d[\d,]*)\s+(?:songs?|tracks?|items?)\b/i);
+        if (countMatch) {
+          const parsedTotal = parseInt(countMatch[1].replace(/,/g, ''), 10);
+          if (Number.isFinite(parsedTotal) && parsedTotal >= tracks.length) {
+            sourceTrackCount = parsedTotal;
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  const isTruncated = Boolean(
+    (sourceTrackCount !== null && sourceTrackCount > tracks.length) ||
+    (sourceTrackCount === null && tracks.length >= 100)
+  );
+  const partial = tracks.length === 0 || isTruncated;
+
+  let notice = null;
+  if (tracks.length === 0) {
+    notice = 'Playlist title and artwork were loaded via official Spotify oEmbed, but Spotify did not expose individual tracks for this link.';
+  } else if (sourceTrackCount !== null && sourceTrackCount > tracks.length) {
+    notice = `Imported ${tracks.length} of ${sourceTrackCount} tracks. Spotify's public embed limits unauthenticated playlists to the first 100 tracks without full Spotify API access.`;
+  } else if (isTruncated) {
+    notice = `Imported ${tracks.length} tracks. Spotify's public embed may limit public playlists to 100 tracks without full Spotify API access.`;
+  }
+
   const playlistResult = {
     id: `spotify_${playlistId}`,
     spotifyPlaylistId: playlistId,
     title,
-    description: entity?.description || (partial
+    description: entity?.description || (tracks.length === 0
       ? 'Metadata retrieved via official Spotify oEmbed. Tracklist is currently restricted or unavailable without full Spotify API access.'
-      : 'Public Spotify Playlist imported without Spotify Premium'),
+      : isTruncated
+        ? `Public Spotify playlist (${sourceTrackCount ? `${tracks.length} of ${sourceTrackCount}` : `${tracks.length}`} tracks exposed by Spotify's public embed).`
+        : 'Public Spotify Playlist imported without Spotify Premium'),
     emoji: '🟢',
     color: 'from-[#1ed760] to-slate-900',
     artworkUrl: coverImage,
@@ -301,16 +367,19 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
     embedUrl: oembed?.iframe_url || embedUrl,
     trackCount: tracks.length,
     tracksCount: tracks.length,
+    importedCount: tracks.length,
+    uniqueTrackCount,
+    duplicateCount,
+    sourceTrackCount,
+    isTruncated,
     tracks,
-    source: partial ? 'spotify_oembed' : 'spotify_public_embed',
+    source: tracks.length === 0 ? 'spotify_oembed' : 'spotify_public_embed',
     partial,
-    notice: partial
-      ? 'Playlist title and artwork were loaded via official Spotify oEmbed, but Spotify did not expose individual tracks for this link.'
-      : null,
+    notice,
     isSpotify: true
   };
 
-  if (!partial) {
+  if (tracks.length > 0 && !isTruncated) {
     spotifyPlaylistCache.set(playlistId, playlistResult);
   }
   return playlistResult;

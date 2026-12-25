@@ -407,6 +407,11 @@ export default function App() {
       tracks: customPl.tracks || [],
       isSpotify: Boolean(customPl.isSpotify),
       partial: Boolean(customPl.partial),
+      isTruncated: Boolean(customPl.isTruncated),
+      importedCount: typeof customPl.importedCount === "number" ? customPl.importedCount : (customPl.tracks?.length || 0),
+      uniqueTrackCount: typeof customPl.uniqueTrackCount === "number" ? customPl.uniqueTrackCount : (customPl.tracks?.length || 0),
+      duplicateCount: typeof customPl.duplicateCount === "number" ? customPl.duplicateCount : 0,
+      sourceTrackCount: typeof customPl.sourceTrackCount === "number" ? customPl.sourceTrackCount : null,
       notice: customPl.notice || null
     });
   };
@@ -438,6 +443,11 @@ export default function App() {
           tracks: data.playlist.tracks || [],
           isSpotify: true,
           partial: Boolean(data.playlist.partial),
+          isTruncated: Boolean(data.playlist.isTruncated),
+          importedCount: typeof data.playlist.importedCount === "number" ? data.playlist.importedCount : (data.playlist.tracks?.length || 0),
+          uniqueTrackCount: typeof data.playlist.uniqueTrackCount === "number" ? data.playlist.uniqueTrackCount : (data.playlist.tracks?.length || 0),
+          duplicateCount: typeof data.playlist.duplicateCount === "number" ? data.playlist.duplicateCount : 0,
+          sourceTrackCount: typeof data.playlist.sourceTrackCount === "number" ? data.playlist.sourceTrackCount : null,
           notice: data.playlist.notice || null,
           id: data.playlist.id
         });

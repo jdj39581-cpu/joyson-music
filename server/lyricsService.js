@@ -3,7 +3,41 @@ const axios = require('axios');
 
 const LYRICS_USER_AGENT = 'AuraBeatMusicPlayer/2.0 (https://joyson-music.onrender.com)';
 const MAX_CACHE_ENTRIES = 500;
+const POSITIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for verified matches
+const NEGATIVE_CACHE_TTL_MS = 30 * 60 * 1000; // 30 mins for plain / instrumental / misses
 const lyricsCache = new Map();
+
+const VERSION_TAG_PATTERNS = [
+  ['live', /\blive\b|\bin concert\b/i],
+  ['remix', /\bremix\b|\bflip\b|\bbootleg\b|\bclub mix\b|\bdj mix\b/i],
+  ['acoustic', /\bacoustic\b|\bunplugged\b/i],
+  ['instrumental', /\binstrumental\b|\bkaraoke\b|\bminus one\b/i],
+  ['cover', /\bcover\b|\btribute\b/i],
+  ['slowed', /\bslowed\b|\breverb\b/i],
+  ['sped_up', /\bsped up\b|\bnightcore\b/i],
+  ['lofi', /\blo[\s-]?fi\b/i],
+  ['demo', /\bdemo\b/i],
+  ['mashup', /\bmashup\b/i]
+];
+
+function extractVersionTags(str) {
+  const s = String(str || '');
+  const tags = new Set();
+  for (const [label, regex] of VERSION_TAG_PATTERNS) {
+    if (regex.test(s)) tags.add(label);
+  }
+  return tags;
+}
+
+function isGenericAlbum(album) {
+  const a = String(album || '').trim();
+  if (!a) return true;
+  return /^(spotify|spotify playlist|public spotify playlist|imported spotify playlist|youtube|youtube worldwide audio|youtube official embed|mix|playlist|single|unknown|unknown album|ai curated playlist|custom playlist)$/i.test(a);
+}
+
+function clearLyricsCache() {
+  lyricsCache.clear();
+}
 
 function normalizeText(str) {
   return (str || '')
@@ -40,6 +74,17 @@ function extractAllArtistTokens(artist) {
     .split(/,|&|\bfeat\.?\b|\bft\.?\b|\//i)
     .map(a => normalizeText(a))
     .filter(a => a.length >= 2);
+}
+
+function tokenize(text) {
+  return normalizeText(text).split(' ').filter(w => w.length >= 2);
+}
+
+function computeTokenOverlap(tokensA, tokensB) {
+  if (!tokensA.length || !tokensB.length) return 0;
+  const setB = new Set(tokensB);
+  const matches = tokensA.filter(t => setB.has(t)).length;
+  return matches / Math.max(tokensA.length, tokensB.length);
 }
 
 /**
@@ -124,81 +169,125 @@ function isMostlyLatin(text) {
   return asciiLetters / nonSpace > 0.45;
 }
 
-function scoreCandidate(candidate, queryTitle, queryArtist, targetDurationSec) {
-  const candTitle = normalizeText(candidate.trackName || candidate.name || '');
+function scoreCandidate(candidate, queryTitle, queryArtist, targetDurationSec, targetAlbum = '') {
+  const rawCandTitle = candidate.trackName || candidate.name || '';
+  const candTitle = normalizeText(rawCandTitle);
   const candArtist = normalizeText(candidate.artistName || '');
+  const candAlbum = normalizeText(candidate.albumName || '');
   const normQueryTitle = normalizeText(queryTitle);
   const cleanQueryTitle = normalizeText(cleanTrackTitle(queryTitle));
   const artistTokens = extractAllArtistTokens(queryArtist);
+  const normTargetAlbum = isGenericAlbum(targetAlbum) ? '' : normalizeText(targetAlbum);
 
   let score = 0;
 
-  // Title verification
+  // 1. Strict Title Verification
   if (!candTitle || (!normQueryTitle && !cleanQueryTitle)) return -999;
 
   if (candTitle === normQueryTitle || candTitle === cleanQueryTitle) {
-    score += 90;
-  } else if (candTitle.includes(cleanQueryTitle) || cleanQueryTitle.includes(candTitle)) {
-    score += 55;
+    score += 100;
   } else {
-    const queryWords = cleanQueryTitle.split(' ').filter(w => w.length >= 2);
-    const matchCount = queryWords.filter(w => candTitle.includes(w)).length;
-    if (queryWords.length === 0 || matchCount === 0) {
-      return -500; // Different song altogether
-    }
-    score += Math.round((matchCount / queryWords.length) * 45);
-  }
-
-  // Artist verification
-  if (artistTokens.length > 0) {
-    const matchedArtists = artistTokens.filter(tok => candArtist.includes(tok) || tok.includes(candArtist));
-    if (matchedArtists.length > 0) {
-      score += 50 + Math.min(20, matchedArtists.length * 10);
+    const queryWords = tokenize(cleanQueryTitle);
+    const candWords = tokenize(candTitle);
+    const overlap = computeTokenOverlap(queryWords, candWords);
+    const sameSingleBase =
+      queryWords.length >= 2 &&
+      candWords.length >= 2 &&
+      (candTitle === cleanQueryTitle || overlap >= 0.75);
+    if (sameSingleBase) {
+      score += Math.round(overlap * 70);
+    } else if (queryWords.length >= 2 && overlap >= 0.6) {
+      score += Math.round(overlap * 55);
     } else {
-      score -= 45;
+      // Reject loose partial/substring matches to avoid wrong songs with similar titles
+      return -999;
     }
   }
 
-  // Avoid matching instrumental/karaoke versions unless requested
-  const reqWantsInstrumental = /instrumental|karaoke/i.test(queryTitle);
-  const candIsInstrumental = candidate.instrumental || /instrumental|karaoke/i.test(candidate.trackName || '');
-  if (!reqWantsInstrumental && candIsInstrumental) {
-    score -= 90;
+  // 2. Strict Artist Verification (empty candArtist MUST NOT match; wrong artist MUST be rejected)
+  if (artistTokens.length > 0) {
+    if (!candArtist) return -999;
+    const candArtistTokens = extractAllArtistTokens(candidate.artistName || '');
+    const matchedArtists = artistTokens.filter(tok => {
+      if (tok.length < 2) return false;
+      if (candArtist === tok) return true;
+      if (candArtistTokens.some(ct => ct === tok)) return true;
+      if (tok.length >= 4 && candArtist.includes(tok)) return true;
+      if (candArtist.length >= 4 && tok.includes(candArtist)) return true;
+      return false;
+    });
+    if (matchedArtists.length === 0) {
+      return -999; // Hard reject: completely different artist
+    }
+    const exactPrimary = candArtistTokens[0] && artistTokens[0] && candArtistTokens[0] === artistTokens[0];
+    score += (exactPrimary ? 60 : 40) + Math.min(20, (matchedArtists.length - 1) * 10);
   }
 
-  // Duration closeness verification
+  // 3. Version / Edition Accuracy (live, remix, acoustic, cover, instrumental, slowed, etc.)
+  const reqTags = extractVersionTags(queryTitle);
+  const candTags = extractVersionTags(`${rawCandTitle} ${candidate.albumName || ''}`);
+  if (candidate.instrumental) candTags.add('instrumental');
+
+  for (const tag of candTags) {
+    if (reqTags.has(tag)) {
+      score += 25;
+    } else {
+      score -= tag === 'instrumental' ? 140 : 85;
+    }
+  }
+  for (const tag of reqTags) {
+    if (!candTags.has(tag)) {
+      score -= tag === 'instrumental' ? 100 : 60;
+    }
+  }
+
+  // 4. Album Verification (when meaningful album metadata is provided)
+  if (normTargetAlbum && candAlbum) {
+    if (candAlbum === normTargetAlbum) {
+      score += 30;
+    } else if (normTargetAlbum.length >= 4 && (candAlbum.includes(normTargetAlbum) || normTargetAlbum.includes(candAlbum))) {
+      score += 15;
+    }
+  }
+
+  // 5. Duration Closeness Verification
   if (targetDurationSec && targetDurationSec > 20 && candidate.duration) {
     const diff = Math.abs(candidate.duration - targetDurationSec);
-    if (diff <= 2.5) score += 65;
-    else if (diff <= 6) score += 45;
-    else if (diff <= 15) score += 20;
-    else if (diff <= 30) score += 0;
-    else if (diff > 60) score -= 55;
-    else score -= 25;
+    if (diff <= 3) score += 60;
+    else if (diff <= 7) score += 40;
+    else if (diff <= 15) score += 15;
+    else if (diff <= 30) score -= 10;
+    else if (diff <= 60) score -= 45;
+    else score -= 120; // Strongly reject drastically different track durations
   }
 
-  // Prefer genuine synced LRC lyrics with complete coverage
+  // 6. Lyrics Availability Tie-Breaker (capped so it can NEVER override artist/version/duration)
   if (candidate.syncedLyrics) {
     const lines = parseLrc(candidate.syncedLyrics);
     const sungLines = lines.filter(l => !l.isInstrumental);
     if (sungLines.length >= 8) {
-      score += 120 + Math.min(40, sungLines.length);
-      if (isMostlyLatin(candidate.syncedLyrics)) {
-        score += 22; // Prefer readable Latin/Romanized lyrics when multiple scripts exist
-      }
+      score += 50;
+      if (isMostlyLatin(candidate.syncedLyrics)) score += 6;
     } else if (sungLines.length >= 4) {
-      score += 40;
+      score += 25;
     } else {
-      score -= 60; // Tiny snippet
+      score -= 30;
     }
   } else if (candidate.plainLyrics && candidate.plainLyrics.trim().length > 40) {
-    score += 25;
+    score += 12;
+  } else if (candidate.instrumental && reqTags.has('instrumental')) {
+    score += 20;
+  } else if (candidate.instrumental) {
+    // Allow exact instrumental track to surface honestly as instrumental only if no vocal match exists
+    score += 0;
   } else {
-    score -= 100;
+    score -= 90;
   }
 
   return score;
 }
+
+const MIN_CONFIDENCE_SCORE = 110;
 
 async function fetchFromLrclib(title, artist, album = '', durationSec = null) {
   const cleanedTitle = cleanTrackTitle(title);
@@ -207,24 +296,31 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null) {
 
   let allCandidates = [];
   const seenIds = new Set();
+  let hadNetworkError = false;
 
-  // 1. Direct exact endpoint attempt + primary search in parallel
+  // 1. Direct exact endpoint attempt + primary artist/title search in parallel
   const requests = [];
   if (cleanedTitle && primaryArtist) {
     const getParams = { track_name: cleanedTitle, artist_name: primaryArtist };
-    if (album && !/spotify|mix|playlist/i.test(album)) getParams.album_name = album;
+    if (album && !isGenericAlbum(album)) getParams.album_name = album;
     if (durationSec && durationSec > 20) getParams.duration = Math.round(durationSec);
     requests.push(
       axios.get('https://lrclib.net/api/get', { params: getParams, headers, timeout: 3000 })
         .then(r => (r.data ? [r.data] : []))
-        .catch(() => [])
+        .catch(err => {
+          if (!err.response || err.response.status >= 500 || err.response.status === 429) hadNetworkError = true;
+          return [];
+        })
     );
     requests.push(
       axios.get('https://lrclib.net/api/search', {
         params: { track_name: cleanedTitle, artist_name: primaryArtist },
         headers,
         timeout: 3500
-      }).then(r => (Array.isArray(r.data) ? r.data : [])).catch(() => [])
+      }).then(r => (Array.isArray(r.data) ? r.data : [])).catch(err => {
+        if (!err.response || err.response.status >= 500 || err.response.status === 429) hadNetworkError = true;
+        return [];
+      })
     );
   }
 
@@ -234,7 +330,10 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null) {
         params: { q: primaryArtist ? `${cleanedTitle} ${primaryArtist}` : cleanedTitle },
         headers,
         timeout: 3500
-      }).then(r => (Array.isArray(r.data) ? r.data : [])).catch(() => [])
+      }).then(r => (Array.isArray(r.data) ? r.data : [])).catch(err => {
+        if (!err.response || err.response.status >= 500 || err.response.status === 429) hadNetworkError = true;
+        return [];
+      })
     );
   }
 
@@ -248,9 +347,11 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null) {
     }
   }
 
-  // Fallback broader title-only search if nothing usable came back
-  const hasGoodSynced = allCandidates.some(c => scoreCandidate(c, title, artist, durationSec) >= 160 && c.syncedLyrics);
-  if (!hasGoodSynced && cleanedTitle) {
+  // Only do a broader title-only search when no artist was provided OR nothing confident matched yet
+  const hasGoodSynced = allCandidates.some(
+    c => scoreCandidate(c, title, artist, durationSec, album) >= MIN_CONFIDENCE_SCORE && c.syncedLyrics
+  );
+  if (!hasGoodSynced && cleanedTitle && !primaryArtist) {
     try {
       const searchRes = await axios.get('https://lrclib.net/api/search', {
         params: { q: cleanedTitle },
@@ -265,19 +366,46 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null) {
           }
         }
       }
-    } catch (e) {}
+    } catch (err) {
+      if (!err.response || err.response.status >= 500 || err.response.status === 429) hadNetworkError = true;
+    }
   }
 
-  if (allCandidates.length === 0) return null;
+  if (allCandidates.length === 0) return { result: null, hadNetworkError };
 
   const ranked = allCandidates
-    .map(c => ({ c, score: scoreCandidate(c, title, artist, durationSec) }))
-    .filter(x => x.score > 40)
+    .map(c => ({ c, score: scoreCandidate(c, title, artist, durationSec, album) }))
+    .filter(x => x.score >= MIN_CONFIDENCE_SCORE)
     .sort((a, b) => b.score - a.score);
 
-  if (ranked.length === 0) return null;
+  if (ranked.length === 0) return { result: null, hadNetworkError };
 
   const best = ranked[0].c;
+  const bestScore = ranked[0].score;
+
+  // Honest instrumental track handling (do not fetch unrelated lyrics from fallback providers)
+  if (best.instrumental && !best.syncedLyrics && !(best.plainLyrics && best.plainLyrics.trim().length > 20)) {
+    return {
+      hadNetworkError: false,
+      result: {
+        found: true,
+        synced: false,
+        instrumental: true,
+        confidence: bestScore,
+        source: 'LRCLIB',
+        trackName: best.trackName,
+        artistName: best.artistName,
+        albumName: best.albumName,
+        duration: best.duration,
+        lyrics: [],
+        variants: [],
+        plainLyrics: '',
+        plainLines: [],
+        message: 'This track is marked as instrumental.'
+      }
+    };
+  }
+
   if (best.syncedLyrics) {
     const parsed = parseLrc(best.syncedLyrics);
     if (parsed.filter(l => !l.isInstrumental).length >= 4) {
@@ -303,18 +431,23 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null) {
       }
 
       return {
-        found: true,
-        synced: true,
-        source: 'LRCLIB',
-        trackName: best.trackName,
-        artistName: best.artistName,
-        albumName: best.albumName,
-        duration: best.duration,
-        lyrics: parsed,
-        variants,
-        plainLyrics: best.plainLyrics || '',
-        plainLines: (best.plainLyrics || '').split(/\r?\n/).filter(Boolean),
-        message: null
+        hadNetworkError: false,
+        result: {
+          found: true,
+          synced: true,
+          instrumental: false,
+          confidence: bestScore,
+          source: 'LRCLIB',
+          trackName: best.trackName,
+          artistName: best.artistName,
+          albumName: best.albumName,
+          duration: best.duration,
+          lyrics: parsed,
+          variants,
+          plainLyrics: best.plainLyrics || '',
+          plainLines: (best.plainLyrics || '').split(/\r?\n/).filter(Boolean),
+          message: null
+        }
       };
     }
   }
@@ -322,21 +455,27 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null) {
   if (best.plainLyrics && best.plainLyrics.trim().length > 20) {
     const plainLines = best.plainLyrics.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     return {
-      found: true,
-      synced: false,
-      source: 'LRCLIB',
-      trackName: best.trackName,
-      artistName: best.artistName,
-      albumName: best.albumName,
-      duration: best.duration,
-      lyrics: [],
-      plainLyrics: best.plainLyrics,
-      plainLines,
-      message: 'Real-time timestamps are unavailable for this track. Showing verified plain lyrics.'
+      hadNetworkError: false,
+      result: {
+        found: true,
+        synced: false,
+        instrumental: false,
+        confidence: bestScore,
+        source: 'LRCLIB',
+        trackName: best.trackName,
+        artistName: best.artistName,
+        albumName: best.albumName,
+        duration: best.duration,
+        lyrics: [],
+        variants: [],
+        plainLyrics: best.plainLyrics,
+        plainLines,
+        message: 'Real-time timestamps are unavailable for this track. Showing verified plain lyrics (not synchronized).'
+      }
     };
   }
 
-  return null;
+  return { result: null, hadNetworkError };
 }
 
 async function fetchPlainFromLyricsOvh(title, artist) {
@@ -390,15 +529,24 @@ async function getSynchronizedLyrics({ title, artist = '', album = '', duration 
     };
   }
 
-  const durationSec = duration ? Number(duration) : null;
-  const cacheKey = `${cleanTrackTitle(title).toLowerCase()}::${extractPrimaryArtist(artist).toLowerCase()}::${durationSec ? Math.round(durationSec / 10) : 'any'}`;
+  const durationSec = duration && !isNaN(Number(duration)) && Number(duration) > 0 ? Number(duration) : null;
+  const normAlbum = isGenericAlbum(album) ? '' : normalizeText(album);
+  const versionKey = [...extractVersionTags(title)].sort().join(',');
+  const cacheKey = `${normalizeText(cleanTrackTitle(title))}::${versionKey}::${normalizeText(extractPrimaryArtist(artist))}::${normAlbum}::${durationSec ? Math.round(durationSec / 10) : 'any'}`;
 
-  if (lyricsCache.has(cacheKey)) {
-    return lyricsCache.get(cacheKey);
+  const cached = lyricsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+  if (cached) {
+    lyricsCache.delete(cacheKey);
   }
 
-  let result = await fetchFromLrclib(title, artist, album, durationSec);
+  const lrcLookup = await fetchFromLrclib(title, artist, album, durationSec);
+  let result = lrcLookup.result;
+  let hadNetworkError = lrcLookup.hadNetworkError;
 
+  // Do not fall back to Lyrics.ovh if LRCLIB identified an exact instrumental track
   if (!result) {
     result = await fetchPlainFromLyricsOvh(title, artist);
   }
@@ -407,25 +555,34 @@ async function getSynchronizedLyrics({ title, artist = '', album = '', duration 
     result = {
       found: false,
       synced: false,
+      instrumental: false,
       source: null,
       trackName: title,
       artistName: artist,
       lyrics: [],
+      variants: [],
       plainLines: [],
       message: 'Exact synchronized lyrics are unavailable for this track.'
     };
   }
 
-  if (lyricsCache.size >= MAX_CACHE_ENTRIES) {
-    const firstKey = lyricsCache.keys().next().value;
-    lyricsCache.delete(firstKey);
+  // Never permanently cache transient provider/network failures
+  if (!hadNetworkError || result.found) {
+    const ttl = result.found && result.synced ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS;
+    if (lyricsCache.size >= MAX_CACHE_ENTRIES) {
+      const firstKey = lyricsCache.keys().next().value;
+      lyricsCache.delete(firstKey);
+    }
+    lyricsCache.set(cacheKey, { value: result, expiresAt: Date.now() + ttl });
   }
-  lyricsCache.set(cacheKey, result);
   return result;
 }
 
 module.exports = {
   getSynchronizedLyrics,
   parseLrc,
-  cleanTrackTitle
+  cleanTrackTitle,
+  scoreCandidate,
+  extractVersionTags,
+  clearLyricsCache
 };

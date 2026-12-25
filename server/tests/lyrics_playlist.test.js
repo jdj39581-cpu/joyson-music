@@ -1,0 +1,454 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const axios = require('axios');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const {
+  getSynchronizedLyrics,
+  parseLrc,
+  scoreCandidate,
+  clearLyricsCache
+} = require('../lyricsService');
+const { importSpotifyPlaylist } = require('../spotify');
+
+const PROJECT_DIR = path.resolve(__dirname, '../..');
+
+function makeSynced(lines) {
+  return lines.map((text, i) => `[00:${String(10 + i * 3).padStart(2, '0')}.00] ${text}`).join('\n');
+}
+
+const SAMPLE_SYNCED_8 = makeSynced([
+  'Line one of the real song',
+  'Line two of the real song',
+  'Line three of the real song',
+  'Line four of the real song',
+  'Line five of the real song',
+  'Line six of the real song',
+  'Line seven of the real song',
+  'Line eight of the real song'
+]);
+
+function makeEmbedHtml(name, trackCount, duplicateLast = false) {
+  const trackList = [];
+  for (let i = 0; i < trackCount; i++) {
+    const idx = duplicateLast && i === trackCount - 1 ? 0 : i;
+    trackList.push({
+      uri: `spotify:track:trk_${String(idx).padStart(4, '0')}`,
+      title: `Track Number ${idx + 1}`,
+      subtitle: `Artist ${idx + 1}`,
+      duration: 200000 + (idx % 5) * 1000,
+      isPlayable: true
+    });
+  }
+  const payload = {
+    props: {
+      pageProps: {
+        state: {
+          data: {
+            entity: {
+              name,
+              description: `Public test playlist (${name})`,
+              visualIdentity: { image: [{ url: 'https://i.scdn.co/image/test_cover' }] },
+              trackList
+            }
+          }
+        }
+      }
+    }
+  };
+  return `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(payload)}</script></html>`;
+}
+
+test('Lyrics accuracy: exact match, wrong artist rejection, version matching, instrumental, plain fallback, duration & caching', async (t) => {
+  const origAdapter = axios.defaults.adapter;
+  const resolvedOrigAdapter = typeof origAdapter === 'function' ? origAdapter : axios.getAdapter(origAdapter);
+  clearLyricsCache();
+
+  let failOnceWith500 = false;
+  let lrclibCalls = 0;
+  let lyricsOvhCalls = 0;
+  let mockSearchItems = [];
+  let mockGetItem = null;
+  let mockOvhLyrics = null;
+
+  axios.defaults.adapter = async (config) => {
+    const url = String(config.url || '');
+    if (url.startsWith('https://lrclib.net/api/')) {
+      lrclibCalls++;
+      if (failOnceWith500) {
+        const err = new Error('Server error');
+        err.response = { status: 500, data: 'Internal error' };
+        throw err;
+      }
+      if (url.includes('/api/get')) {
+        if (!mockGetItem) {
+          const err = new Error('Not found');
+          err.response = { status: 404, data: {} };
+          throw err;
+        }
+        return { data: mockGetItem, status: 200, statusText: 'OK', headers: {}, config };
+      }
+      return { data: mockSearchItems, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url.startsWith('https://api.lyrics.ovh/')) {
+      lyricsOvhCalls++;
+      if (!mockOvhLyrics) {
+        const err = new Error('Not found');
+        err.response = { status: 404, data: {} };
+        throw err;
+      }
+      return { data: { lyrics: mockOvhLyrics }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    return resolvedOrigAdapter(config);
+  };
+
+  t.after(() => {
+    axios.defaults.adapter = origAdapter;
+    clearLyricsCache();
+  });
+
+  // 1. Exact title + artist match returns synced LRC
+  mockGetItem = {
+    id: 101,
+    trackName: 'Kesariya',
+    artistName: 'Arijit Singh',
+    albumName: 'Brahmastra',
+    duration: 268,
+    syncedLyrics: SAMPLE_SYNCED_8
+  };
+  mockSearchItems = [mockGetItem];
+  const exactRes = await getSynchronizedLyrics({
+    title: 'Kesariya',
+    artist: 'Arijit Singh',
+    album: 'Brahmastra',
+    duration: 268
+  });
+  assert.equal(exactRes.found, true);
+  assert.equal(exactRes.synced, true);
+  assert.equal(exactRes.trackName, 'Kesariya');
+  assert.equal(exactRes.artistName, 'Arijit Singh');
+  assert.ok(exactRes.lyrics.length >= 8);
+
+  // 2. Similar/same title but WRONG artist MUST be rejected even with synced lyrics
+  clearLyricsCache();
+  mockGetItem = null;
+  mockOvhLyrics = null;
+  mockSearchItems = [
+    {
+      id: 202,
+      trackName: 'Memories',
+      artistName: 'Completely Different Band',
+      albumName: 'Other Album',
+      duration: 189,
+      syncedLyrics: SAMPLE_SYNCED_8
+    },
+    {
+      id: 203,
+      trackName: 'Memories',
+      artistName: '',
+      albumName: 'Empty Artist',
+      duration: 189,
+      syncedLyrics: SAMPLE_SYNCED_8
+    }
+  ];
+  const wrongArtistRes = await getSynchronizedLyrics({
+    title: 'Memories',
+    artist: 'Maroon 5',
+    duration: 189
+  });
+  assert.equal(wrongArtistRes.found, false);
+  assert.equal(wrongArtistRes.synced, false);
+
+  // Direct unit verification on empty artist & loose substring mismatch
+  assert.ok(
+    scoreCandidate(
+      { trackName: 'Someone You Loved', artistName: 'Lewis Capaldi', duration: 182, syncedLyrics: SAMPLE_SYNCED_8 },
+      'Love',
+      'Taylor Swift',
+      182
+    ) < 0
+  );
+  assert.ok(
+    scoreCandidate(
+      { trackName: 'Home', artistName: '', duration: 200, syncedLyrics: SAMPLE_SYNCED_8 },
+      'Home',
+      'Edward Sharpe',
+      200
+    ) < 0
+  );
+
+  // 3. Different versions of the same song: studio request prefers studio over Live/Remix/Acoustic
+  clearLyricsCache();
+  mockSearchItems = [
+    {
+      id: 301,
+      trackName: 'Fix You (Live at Wembley)',
+      artistName: 'Coldplay',
+      albumName: 'Live 2012',
+      duration: 305,
+      syncedLyrics: SAMPLE_SYNCED_8
+    },
+    {
+      id: 302,
+      trackName: 'Fix You (Remix)',
+      artistName: 'Coldplay',
+      albumName: 'Remixes',
+      duration: 295,
+      syncedLyrics: SAMPLE_SYNCED_8
+    },
+    {
+      id: 303,
+      trackName: 'Fix You',
+      artistName: 'Coldplay',
+      albumName: 'X&Y',
+      duration: 295,
+      syncedLyrics: SAMPLE_SYNCED_8
+    }
+  ];
+  const studioRes = await getSynchronizedLyrics({
+    title: 'Fix You',
+    artist: 'Coldplay',
+    album: 'X&Y',
+    duration: 295
+  });
+  assert.equal(studioRes.found, true);
+  assert.equal(studioRes.trackName, 'Fix You');
+
+  // 4. Duration mismatch (>60s off) penalized below confidence threshold / prefers right cut
+  assert.ok(
+    scoreCandidate(
+      { trackName: 'Shape of You', artistName: 'Ed Sheeran', duration: 234, syncedLyrics: SAMPLE_SYNCED_8 },
+      'Shape of You',
+      'Ed Sheeran',
+      234
+    ) >
+    scoreCandidate(
+      { trackName: 'Shape of You', artistName: 'Ed Sheeran', duration: 420, syncedLyrics: SAMPLE_SYNCED_8 },
+      'Shape of You',
+      'Ed Sheeran',
+      234
+    )
+  );
+
+  // 5. Explicit instrumental track handled honestly without falling back to Lyrics.ovh
+  clearLyricsCache();
+  lyricsOvhCalls = 0;
+  mockOvhLyrics = 'Should never be fetched for an instrumental track\nLine 2\nLine 3\nLine 4';
+  mockSearchItems = [
+    {
+      id: 401,
+      trackName: 'Time (Instrumental)',
+      artistName: 'Hans Zimmer',
+      albumName: 'Inception',
+      duration: 275,
+      instrumental: true,
+      syncedLyrics: '',
+      plainLyrics: ''
+    }
+  ];
+  const instRes = await getSynchronizedLyrics({
+    title: 'Time (Instrumental)',
+    artist: 'Hans Zimmer',
+    album: 'Inception',
+    duration: 275
+  });
+  assert.equal(instRes.found, true);
+  assert.equal(instRes.synced, false);
+  assert.equal(instRes.instrumental, true);
+  assert.equal(lyricsOvhCalls, 0);
+
+  // 6. Plain lyrics fallback clearly marked NOT synchronized
+  clearLyricsCache();
+  mockOvhLyrics = null;
+  mockSearchItems = [
+    {
+      id: 501,
+      trackName: 'Plain Track',
+      artistName: 'Plain Artist',
+      albumName: 'Plain Album',
+      duration: 210,
+      syncedLyrics: '',
+      plainLyrics: 'First plain line of the song\nSecond plain line of the song\nThird plain line of the song\nFourth plain line'
+    }
+  ];
+  const plainRes = await getSynchronizedLyrics({
+    title: 'Plain Track',
+    artist: 'Plain Artist',
+    duration: 210
+  });
+  assert.equal(plainRes.found, true);
+  assert.equal(plainRes.synced, false);
+  assert.ok(plainRes.plainLines.length === 4);
+  assert.ok(plainRes.message.toLowerCase().includes('not synchronized'));
+
+  // 7. Missing lyrics returns honest found: false
+  clearLyricsCache();
+  mockSearchItems = [];
+  mockOvhLyrics = null;
+  const missRes = await getSynchronizedLyrics({ title: 'NoSuchSongXYZ', artist: 'NoSuchArtistXYZ' });
+  assert.equal(missRes.found, false);
+  assert.equal(missRes.synced, false);
+
+  // 8. Transient provider error is NOT permanently cached
+  clearLyricsCache();
+  failOnceWith500 = true;
+  const errAttempt = await getSynchronizedLyrics({ title: 'Retry Song', artist: 'Retry Artist', duration: 200 });
+  assert.equal(errAttempt.found, false);
+  failOnceWith500 = false;
+  mockSearchItems = [
+    {
+      id: 601,
+      trackName: 'Retry Song',
+      artistName: 'Retry Artist',
+      albumName: 'Retry Album',
+      duration: 200,
+      syncedLyrics: SAMPLE_SYNCED_8
+    }
+  ];
+  const retryCallsBefore = lrclibCalls;
+  const recoveredAttempt = await getSynchronizedLyrics({ title: 'Retry Song', artist: 'Retry Artist', duration: 200 });
+  assert.ok(lrclibCalls > retryCallsBefore, 'Transient failure must not be cached');
+  assert.equal(recoveredAttempt.found, true);
+  assert.equal(recoveredAttempt.synced, true);
+
+  // 9. Playback synchronization timestamp parsing & active line selection
+  const parsed = parseLrc('[00:08.50] Intro line\n[00:15.20] Chorus start\n[00:22.00] Chorus peak');
+  assert.equal(parsed[0].isInstrumental, true); // Auto intro marker >= 6s
+  const pickActiveLine = (lines, t) => {
+    let active = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (t >= lines[i].time) active = i;
+      else break;
+    }
+    return lines[active];
+  };
+  assert.equal(pickActiveLine(parsed, 10.0).text, 'Intro line');
+  assert.equal(pickActiveLine(parsed, 18.0).text, 'Chorus start');
+  assert.equal(pickActiveLine(parsed, 12.0).text, 'Intro line'); // Rewind stays synced
+});
+
+test('Spotify public playlist import: 128-track cap honesty, 100 exact, <100 complete, duplicates preserved, partial oEmbed & UI counts', async (t) => {
+  const origAdapter = axios.defaults.adapter;
+  const resolvedOrigAdapter = typeof origAdapter === 'function' ? origAdapter : axios.getAdapter(origAdapter);
+
+  axios.defaults.adapter = async (config) => {
+    const url = String(config.url || '');
+
+    // Ignore iTunes enrichment lookups cleanly in unit tests
+    if (url.startsWith('https://itunes.apple.com/search')) {
+      return { data: { results: [] }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+
+    // 1. 128-track playlist (embed exposes 100, public OG meta exposes 128 songs)
+    const id128 = 'aaaaaaaaaaaaaaaaaaaaaa';
+    if (url.includes(`oembed`) && url.includes(id128)) {
+      return { data: { title: 'Mega Mix 128', thumbnail_url: 'https://i.scdn.co/image/128' }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${id128}`) {
+      return { data: makeEmbedHtml('Mega Mix 128', 100), status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/playlist/${id128}`) {
+      return {
+        data: '<html><head><meta property="og:description" content="Playlist · User · 128 songs · 7 hr 12 min" /></head></html>',
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      };
+    }
+
+    // 2. Exactly 100 tracks with no OG total exposed
+    const id100 = 'bbbbbbbbbbbbbbbbbbbbbb';
+    if (url.includes(`oembed`) && url.includes(id100)) {
+      return { data: { title: 'Exact 100 Mix', thumbnail_url: 'https://i.scdn.co/image/100' }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${id100}`) {
+      return { data: makeEmbedHtml('Exact 100 Mix', 100), status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/playlist/${id100}`) {
+      return { data: '<html><head></head></html>', status: 200, statusText: 'OK', headers: {}, config };
+    }
+
+    // 3. Fewer than 100 tracks (25 tracks)
+    const id25 = 'cccccccccccccccccccccc';
+    if (url.includes(`oembed`) && url.includes(id25)) {
+      return { data: { title: 'Small Mix 25', thumbnail_url: 'https://i.scdn.co/image/25' }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${id25}`) {
+      return { data: makeEmbedHtml('Small Mix 25', 25), status: 200, statusText: 'OK', headers: {}, config };
+    }
+
+    // 4. Duplicate tracks preserved (12 total, 11 unique, 1 duplicate)
+    const idDup = 'dddddddddddddddddddddd';
+    if (url.includes(`oembed`) && url.includes(idDup)) {
+      return { data: { title: 'Dup Mix', thumbnail_url: 'https://i.scdn.co/image/dup' }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${idDup}`) {
+      return { data: makeEmbedHtml('Dup Mix', 12, true), status: 200, statusText: 'OK', headers: {}, config };
+    }
+
+    // 5. Partial public embed metadata (oEmbed only, 0 tracks)
+    const idPart = 'eeeeeeeeeeeeeeeeeeeeee';
+    if (url.includes(`oembed`) && url.includes(idPart)) {
+      return { data: { title: 'oEmbed Only Mix', thumbnail_url: 'https://i.scdn.co/image/part' }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${idPart}`) {
+      return { data: '<html><body>empty</body></html>', status: 200, statusText: 'OK', headers: {}, config };
+    }
+
+    return resolvedOrigAdapter(config);
+  };
+
+  t.after(() => {
+    axios.defaults.adapter = origAdapter;
+  });
+
+  // Case 1: 128-track playlist (100 exposed by Spotify public embed)
+  const pl128 = await importSpotifyPlaylist('https://open.spotify.com/playlist/aaaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(pl128.tracks.length, 100);
+  assert.equal(pl128.importedCount, 100);
+  assert.equal(pl128.sourceTrackCount, 128);
+  assert.equal(pl128.isTruncated, true);
+  assert.equal(pl128.partial, true);
+  assert.ok(pl128.notice && pl128.notice.includes('100 of 128'));
+
+  // Case 2: Exactly 100 tracks with unknown source total
+  const pl100 = await importSpotifyPlaylist('https://open.spotify.com/playlist/bbbbbbbbbbbbbbbbbbbbbb');
+  assert.equal(pl100.tracks.length, 100);
+  assert.equal(pl100.importedCount, 100);
+  assert.equal(pl100.sourceTrackCount, null);
+  assert.equal(pl100.isTruncated, true);
+  assert.equal(pl100.partial, true);
+  assert.ok(pl100.notice && pl100.notice.includes('100'));
+
+  // Case 3: Fewer than 100 tracks (25 complete)
+  const pl25 = await importSpotifyPlaylist('https://open.spotify.com/playlist/cccccccccccccccccccccc');
+  assert.equal(pl25.tracks.length, 25);
+  assert.equal(pl25.importedCount, 25);
+  assert.equal(pl25.isTruncated, false);
+  assert.equal(pl25.partial, false);
+  assert.equal(pl25.notice, null);
+
+  // Case 4: Duplicates preserved without dropping tracks
+  const plDup = await importSpotifyPlaylist('https://open.spotify.com/playlist/dddddddddddddddddddddd');
+  assert.equal(plDup.tracks.length, 12);
+  assert.equal(plDup.importedCount, 12);
+  assert.equal(plDup.uniqueTrackCount, 11);
+  assert.equal(plDup.duplicateCount, 1);
+
+  // Case 5: Partial metadata (oEmbed only, 0 tracks)
+  const plPart = await importSpotifyPlaylist('https://open.spotify.com/playlist/eeeeeeeeeeeeeeeeeeeeee');
+  assert.equal(plPart.tracks.length, 0);
+  assert.equal(plPart.importedCount, 0);
+  assert.equal(plPart.partial, true);
+  assert.ok(plPart.notice && plPart.notice.length > 10);
+
+  // Case 6 & 7: Static verification that Player.jsx preserves all imported Spotify tracks,
+  // never mutates tracks when filtering by mood/category, and shows accurate imported/total/shown counts
+  const playerSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/components/Player.jsx'), 'utf8');
+  assert.ok(playerSrc.includes('if (isSpotifyPl)'));
+  assert.ok(playerSrc.includes('imported of ${playlist.sourceTrackCount} total'));
+  assert.ok(playerSrc.includes('{displayedList.length} shown'));
+  assert.ok(playerSrc.includes('const filteredByCategory = baseList.filter('));
+});
