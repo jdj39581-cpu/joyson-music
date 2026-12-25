@@ -2,15 +2,21 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const axios = require('axios');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
+
+process.env.NODE_ENV = 'test';
 
 const {
   getSynchronizedLyrics,
   parseLrc,
   scoreCandidate,
+  detectScript,
   clearLyricsCache
 } = require('../lyricsService');
 const { importSpotifyPlaylist } = require('../spotify');
+const { searchUniversalMusicCatalog, analyzeMoodAndRecommend } = require('../moodService');
+const app = require('../index');
 
 const PROJECT_DIR = path.resolve(__dirname, '../..');
 
@@ -451,4 +457,276 @@ test('Spotify public playlist import: 128-track cap honesty, 100 exact, <100 com
   assert.ok(playerSrc.includes('imported of ${playlist.sourceTrackCount} total'));
   assert.ok(playerSrc.includes('{displayedList.length} shown'));
   assert.ok(playerSrc.includes('const filteredByCategory = baseList.filter('));
+});
+
+test('Multilingual Unicode script matching (Kannada, Tamil, Telugu, Malayalam, Hindi, English), ambiguity guard, fake 3:30 removal, cross-match & report API', async (t) => {
+  const origAdapter = axios.defaults.adapter;
+  const resolvedOrigAdapter = typeof origAdapter === 'function' ? origAdapter : axios.getAdapter(origAdapter);
+  const origYtKey = process.env.YOUTUBE_API_KEY;
+  process.env.YOUTUBE_API_KEY = 'test_yt_crossmatch_key';
+  clearLyricsCache();
+
+  const SAMPLE_KANNADA = makeSynced([
+    'ಗದ ಗದ ಗದ ಗಡಂಗ್ ರಕ್ಕಮ್ಮ',
+    'ನೋಡು ನೋಡು ಈ ಕಣ್ಣ ನೋಟ',
+    'ಬಂದು ಬಂದು ಕುಣಿಯೋಣ ಈಗ',
+    'ಹಾಡು ಹಾಡು ಮನಸಿನ ಮಾತು',
+    'ಕನಸು ಕನಸು ಇಂದು ನನಸು',
+    'ಬಾನಿನ ಮೇಲೆ ತಾರೆಗಳ ಜಾತ್ರೆ',
+    'ನಗು ನಗು ನೀ ಸದಾ ಹೀಗೆ',
+    'ಜೀವನ ಸಾಗಲಿ ಸಂಗೀತದಲ್ಲಿ'
+  ]);
+  const SAMPLE_TAMIL = makeSynced([
+    'கடங் ராக்கம்மா வா வா',
+    'பாரு பாரு இந்த உலகம்',
+    'ஆடு ஆடு சந்தோஷமாக',
+    'பாடு பாடு மனதின் பாடல்',
+    'கனவு கனவு இன்று நனவு',
+    'வானத்தின் மேலே நட்சத்திரங்கள்',
+    'சிரிப்பு சிரிப்பு என்றும் நிலைக்கட்டும்',
+    'இசை இசை வாழ்க்கை முழுவதும்'
+  ]);
+  const SAMPLE_TELUGU = makeSynced([
+    'మనసున మల్లెలు పూసెను',
+    'కలలో నీవే కనబడెనే',
+    'పాటలు పాడుదాం ఆనందంగా',
+    'ఆటలు ఆడుదాం సంతోషంగా',
+    'వెన్నెల రాత్రిలో నీ తోడు',
+    'నవ్వులు విరిసే ఈ వేళలో',
+    'జీవితం అంతా సంగీతమే',
+    'హృదయం పాడే ప్రేమ గీతం'
+  ]);
+  const SAMPLE_MALAYALAM = makeSynced([
+    'മനസ്സിൽ പൂത്ത പൂക്കൾ പോലെ',
+    'കാണാം കാണാം നിന്റെ മുഖം',
+    'പാടാം പാടാം സന്തോഷത്തോടെ',
+    'ആടാം ആടാം താളത്തിൽ ഇന്ന്',
+    'നിലാവ് പെയ്യുന്ന ഈ രാത്രി',
+    'സ്വപ്നങ്ങൾ വിരിയും ഈ നേരം',
+    'ജീവിതം മുഴുവൻ സംഗീതമാണ്',
+    'ഹൃദയം പാടും പ്രേമഗാനം'
+  ]);
+  const SAMPLE_HINDI = makeSynced([
+    'बादलों की तरह ही तो तूने',
+    'मुझ पे साया किया है',
+    'बारिशों की तरह ही तो तूने',
+    'खुशियों से भिगाया है',
+    'दिल की धड़कन कहती है',
+    'तू ही मेरा जहाँ है',
+    'साथ तेरा ही काफी है',
+    'हर पल तुझसे जुड़ा है'
+  ]);
+  const SAMPLE_ENGLISH = makeSynced([
+    'First things first I will say',
+    'All the words inside my head',
+    'I am fired up and tired',
+    'Of the way that things have been',
+    'Second thing second do not tell',
+    'Me what you think I can be',
+    'I am the one at the sail',
+    'I am the master of my sea'
+  ]);
+
+  let currentCandidates = [];
+  let lyricsOvhCalls = 0;
+
+  axios.defaults.adapter = async (config) => {
+    const url = String(config.url || '');
+    if (url.startsWith('https://lrclib.net/api/')) {
+      if (url.includes('/api/get')) {
+        const err = new Error('Not found');
+        err.response = { status: 404, data: {} };
+        throw err;
+      }
+      return { data: currentCandidates, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url.startsWith('https://api.lyrics.ovh/')) {
+      lyricsOvhCalls++;
+      return { data: { lyrics: 'Wrong unverified fallback\nLine 2\nLine 3\nLine 4' }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url.startsWith('https://itunes.apple.com/search')) {
+      return {
+        data: {
+          results: [
+            {
+              trackName: 'Memories',
+              artistName: 'Maroon 5',
+              collectionName: 'Jordi',
+              trackTimeMillis: 189000,
+              artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+              previewUrl: 'https://audio-ssl.itunes.apple.com/itunes-assets/m.m4a'
+            }
+          ]
+        },
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      };
+    }
+    if (url.startsWith('https://www.googleapis.com/youtube/v3/search')) {
+      return {
+        data: {
+          items: [
+            {
+              id: { videoId: 'wrong_artist_vid' },
+              snippet: {
+                title: 'Memories',
+                channelTitle: 'Totally Different Singer',
+                thumbnails: { high: { url: 'https://i.ytimg.com/vi/wrong_artist_vid/hqdefault.jpg' } }
+              }
+            }
+          ]
+        },
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      };
+    }
+    return resolvedOrigAdapter(config);
+  };
+
+  const server = http.createServer(app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  t.after(async () => {
+    axios.defaults.adapter = origAdapter;
+    if (origYtKey === undefined) delete process.env.YOUTUBE_API_KEY;
+    else process.env.YOUTUBE_API_KEY = origYtKey;
+    clearLyricsCache();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  // 1. detectScript accuracy across all 6 scripts
+  assert.equal(detectScript(SAMPLE_KANNADA), 'kannada');
+  assert.equal(detectScript(SAMPLE_TAMIL), 'tamil');
+  assert.equal(detectScript(SAMPLE_TELUGU), 'telugu');
+  assert.equal(detectScript(SAMPLE_MALAYALAM), 'malayalam');
+  assert.equal(detectScript(SAMPLE_HINDI), 'devanagari');
+  assert.equal(detectScript(SAMPLE_ENGLISH), 'latin');
+
+  // 2. Ra Ra Rakkamma: even if LRCLIB puts Tamil FIRST and MISLABELS an entry "(Kannada)" with Tamil text,
+  // Kannada request MUST reject Tamil and pick genuine Kannada lyrics!
+  currentCandidates = [
+    { id: 11132323, trackName: 'Ra Ra Rakkamma', artistName: 'Sunidhi Chauhan', albumName: 'Vikrant Rona', duration: 219, syncedLyrics: SAMPLE_TAMIL },
+    { id: 29986104, trackName: 'Ra Ra Rakkamma', artistName: 'Nakash Aziz, Sunidhi Chauhan', albumName: 'Vikrant Rona (Kannada)', duration: 218, syncedLyrics: SAMPLE_TAMIL },
+    { id: 42506350, trackName: 'Ra Ra Rakkamma (From "Vikrant Rona")', artistName: 'Sunidhi Chauhan', albumName: 'Ra Ra Rakkamma (From "Vikrant Rona")', duration: 218, syncedLyrics: SAMPLE_KANNADA }
+  ];
+  const knRes = await getSynchronizedLyrics({ title: 'Ra Ra Rakkamma', artist: 'Sunidhi Chauhan, Nakash Aziz', language: 'kannada' });
+  assert.equal(knRes.found, true);
+  assert.equal(knRes.detectedScript, 'kannada');
+  assert.equal(knRes.candidateId, 42506350);
+
+  // 3. Tamil, Telugu, Malayalam, Hindi, English matching
+  const cases = [
+    { lang: 'tamil', expected: 'tamil', items: [
+      { id: 1, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_KANNADA },
+      { id: 2, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_TAMIL }
+    ] },
+    { lang: 'telugu', expected: 'telugu', items: [
+      { id: 3, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_TAMIL },
+      { id: 4, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_TELUGU }
+    ] },
+    { lang: 'malayalam', expected: 'malayalam', items: [
+      { id: 5, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_TAMIL },
+      { id: 6, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_MALAYALAM }
+    ] },
+    { lang: 'hindi', expected: 'devanagari', items: [
+      { id: 7, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_TAMIL },
+      { id: 8, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_HINDI }
+    ] },
+    { lang: 'english', expected: 'latin', items: [
+      { id: 9, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_HINDI },
+      { id: 10, trackName: 'Pan Song', artistName: 'Singer One', duration: 210, syncedLyrics: SAMPLE_ENGLISH }
+    ] }
+  ];
+  for (const tc of cases) {
+    clearLyricsCache();
+    currentCandidates = tc.items;
+    const r = await getSynchronizedLyrics({ title: 'Pan Song', artist: 'Singer One', language: tc.lang });
+    assert.equal(r.found, true, `${tc.lang} must match`);
+    assert.equal(r.detectedScript, tc.expected, `${tc.lang} must pick ${tc.expected} script`);
+  }
+
+  // 4. Ambiguity guard: when language is UNKNOWN and Tamil/Kannada tie closely -> return Lyrics unavailable
+  clearLyricsCache();
+  lyricsOvhCalls = 0;
+  currentCandidates = [
+    { id: 20, trackName: 'Dheera Dheera', artistName: 'Ananya Bhat', albumName: 'KGF', duration: 222, syncedLyrics: SAMPLE_TAMIL },
+    { id: 21, trackName: 'Dheera Dheera', artistName: 'Ananya Bhat', albumName: 'KGF', duration: 222, syncedLyrics: SAMPLE_KANNADA }
+  ];
+  const ambigRes = await getSynchronizedLyrics({ title: 'Dheera Dheera', artist: 'Ananya Bhat' });
+  assert.equal(ambigRes.found, false);
+  assert.equal(ambigRes.ambiguityDetected, true);
+  assert.ok(ambigRes.message.toLowerCase().includes('lyrics unavailable'));
+  assert.equal(lyricsOvhCalls, 0, 'Must never override ambiguous match with unverified Lyrics.ovh');
+
+  // 5. Strict artist token match rejects "Ananya Sharma" when querying "Ananya Bhat"
+  assert.ok(
+    scoreCandidate(
+      { trackName: 'Test Song', artistName: 'Ananya Sharma', duration: 200, syncedLyrics: SAMPLE_ENGLISH },
+      'Test Song',
+      'Ananya Bhat',
+      200,
+      '',
+      'english'
+    ) < 0
+  );
+
+  // 6. Fake '3:30' duration removed from SONG_DATABASE playlists & language propagated
+  const knMix = await analyzeMoodAndRecommend('kannada');
+  assert.ok(knMix.tracks.length > 0);
+  assert.equal(knMix.tracks[0].language, 'kannada');
+  assert.equal(knMix.tracks[0].durationKnown, false);
+  assert.notEqual(knMix.tracks[0].duration, '3:30');
+
+  // 7. searchUniversalMusicCatalog must NOT attach wrong-artist YouTube video IDs on same-title tracks
+  const uni = await searchUniversalMusicCatalog('Memories', 10);
+  const maroonTrack = uni.find(x => (x.artist || '').toLowerCase().includes('maroon 5'));
+  assert.ok(maroonTrack, 'Apple Music Maroon 5 track should be returned');
+  assert.equal(maroonTrack.youtubeVideoId, null, 'Wrong-artist YouTube video must NOT be cross-attached');
+
+  // 8. Cache hit/miss diagnostics & POST /api/lyrics/report strict sanitization (no secrets/passwords/tokens/emails)
+  clearLyricsCache();
+  currentCandidates = [
+    { id: 42506350, trackName: 'Ra Ra Rakkamma', artistName: 'Sunidhi Chauhan', albumName: 'Vikrant Rona', duration: 218, syncedLyrics: SAMPLE_KANNADA }
+  ];
+  const r1 = await fetch(`${baseUrl}/api/lyrics?title=${encodeURIComponent('Ra Ra Rakkamma')}&artist=${encodeURIComponent('Sunidhi Chauhan')}&language=kannada`);
+  const j1 = await r1.json();
+  assert.equal(j1.diagnostics.cacheStatus, 'miss');
+  assert.equal(j1.diagnostics.selectedResult.detectedScript, 'kannada');
+
+  const r2 = await fetch(`${baseUrl}/api/lyrics?title=${encodeURIComponent('Ra Ra Rakkamma')}&artist=${encodeURIComponent('Sunidhi Chauhan')}&language=kannada`);
+  const j2 = await r2.json();
+  assert.equal(j2.diagnostics.cacheStatus, 'hit');
+
+  const repRes = await fetch(`${baseUrl}/api/lyrics/report`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Ra Ra Rakkamma',
+      artist: 'Sunidhi Chauhan',
+      album: 'Vikrant Rona',
+      duration: 218,
+      language: 'kannada',
+      lyricsProvider: 'LRCLIB',
+      searchQueries: j1.diagnostics.searchQueries,
+      selectedResult: j1.diagnostics.selectedResult,
+      cacheStatus: j1.diagnostics.cacheStatus,
+      reason: 'wrong_language',
+      // Attempt to sneak sensitive fields in — endpoint must ignore them completely
+      password: 'SECRET_PASSWORD',
+      token: 'SECRET_TOKEN',
+      apiKey: 'SECRET_API_KEY',
+      cookie: 'SECRET_COOKIE',
+      email: 'user@example.com'
+    })
+  });
+  assert.equal(repRes.status, 201);
+  const repJson = await repRes.json();
+  assert.equal(repJson.success, true);
+  assert.ok(repJson.reportId);
+  assert.ok(!JSON.stringify(repJson).includes('SECRET_'));
 });

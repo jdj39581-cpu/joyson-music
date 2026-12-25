@@ -6,6 +6,7 @@ const bodyParser = require('body-parser');
 const axios = require('axios');
 const crypto = require('crypto');
 const os = require('os');
+const fs = require('fs');
 const path = require('path');
 
 const {
@@ -468,12 +469,33 @@ app.post('/api/auth/google/link', (req, res) => {
 // REAL-TIME SYNCHRONIZED LYRICS (LRCLIB - Authentic LRC Timestamps, Zero Fake AI)
 // ============================================================================
 
+app.use('/api/lyrics', createRateLimiter({ windowMs: 60 * 1000, max: 120, skipPaths: ['/'] }));
+
+// Bounded, strictly sanitized lyrics-accuracy report log (gitignored under server/data/)
+const LYRICS_REPORTS_PATH = path.join(__dirname, 'data', 'lyrics_reports.jsonl');
+const MAX_LYRICS_REPORTS_MEMORY = 200;
+const MAX_LYRICS_REPORTS_FILE_BYTES = 256 * 1024;
+const lyricsReportsBuffer = [];
+const ALLOWED_REPORT_REASONS = new Set(['wrong_song', 'wrong_language', 'wrong_version', 'out_of_sync', 'missing_lyrics', 'other']);
+
+function safeStr(val, maxLen = 200) {
+  if (val === null || val === undefined) return null;
+  const s = String(val).replace(/[\r\n\t]+/g, ' ').trim();
+  if (!s) return null;
+  return s.slice(0, maxLen);
+}
+
+function safeNum(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+}
+
 app.get('/api/lyrics', async (req, res) => {
-  const { title, artist, album, duration } = req.query;
+  const { title, artist, album, duration, language } = req.query;
   if (!title) return res.status(400).json({ error: 'Title is required' });
 
   try {
-    const result = await fetchTrackLyrics(title, artist || '', album || '', duration || null);
+    const result = await fetchTrackLyrics(title, artist || '', album || '', duration || null, language || '');
     res.json(result);
   } catch (err) {
     console.error('Lyrics fetch error:', err.message);
@@ -481,10 +503,88 @@ app.get('/api/lyrics', async (req, res) => {
       found: false,
       synced: false,
       lyrics: [],
+      variants: [],
       plainLines: [],
-      message: 'Failed to load lyrics from provider.'
+      message: 'Failed to load lyrics from provider.',
+      diagnostics: {
+        query: {
+          title: safeStr(title, 200),
+          artist: safeStr(artist, 200),
+          album: safeStr(album, 200),
+          duration: safeNum(duration),
+          language: safeStr(language, 40)
+        },
+        provider: 'LRCLIB',
+        searchQueries: [],
+        selectedResult: null,
+        cacheStatus: 'bypass',
+        ambiguityDetected: false
+      }
     });
   }
+});
+
+// Sanitized "Report incorrect lyrics" endpoint — never accepts passwords, tokens, cookies, emails, or secrets
+app.post('/api/lyrics/report', (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const title = safeStr(body.title, 200);
+  if (!title) {
+    return res.status(400).json({ error: 'Track title is required to report lyrics.' });
+  }
+
+  const rawSelected = body.selectedResult && typeof body.selectedResult === 'object' ? body.selectedResult : null;
+  const rawQueries = Array.isArray(body.searchQueries)
+    ? body.searchQueries.slice(0, 6).map(q => safeStr(q, 180)).filter(Boolean)
+    : (body.searchQuery ? [safeStr(body.searchQuery, 180)].filter(Boolean) : []);
+
+  const rawReason = safeStr(body.reason, 40) || 'other';
+  const reason = ALLOWED_REPORT_REASONS.has(rawReason) ? rawReason : 'other';
+
+  const report = {
+    id: crypto.randomUUID(),
+    reportedAt: new Date().toISOString(),
+    reason,
+    title,
+    artist: safeStr(body.artist, 200),
+    album: safeStr(body.album, 200),
+    duration: safeNum(body.duration),
+    language: safeStr(body.language, 40),
+    lyricsProvider: safeStr(body.lyricsProvider, 60),
+    searchQuery: rawQueries,
+    selectedResult: rawSelected
+      ? {
+          id: safeStr(rawSelected.id, 60),
+          trackName: safeStr(rawSelected.trackName, 200),
+          artistName: safeStr(rawSelected.artistName, 200),
+          albumName: safeStr(rawSelected.albumName, 200),
+          duration: safeNum(rawSelected.duration),
+          detectedScript: safeStr(rawSelected.detectedScript, 30),
+          confidence: safeNum(rawSelected.confidence)
+        }
+      : null,
+    cacheStatus: ['hit', 'miss', 'bypass'].includes(body.cacheStatus) ? body.cacheStatus : 'unknown'
+  };
+
+  if (lyricsReportsBuffer.length >= MAX_LYRICS_REPORTS_MEMORY) {
+    lyricsReportsBuffer.shift();
+  }
+  lyricsReportsBuffer.push(report);
+
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      const dir = path.dirname(LYRICS_REPORTS_PATH);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      if (fs.existsSync(LYRICS_REPORTS_PATH) && fs.statSync(LYRICS_REPORTS_PATH).size >= MAX_LYRICS_REPORTS_FILE_BYTES) {
+        const lines = fs.readFileSync(LYRICS_REPORTS_PATH, 'utf8').trim().split('\n').slice(-100);
+        fs.writeFileSync(LYRICS_REPORTS_PATH, lines.join('\n') + '\n', 'utf8');
+      }
+      fs.appendFileSync(LYRICS_REPORTS_PATH, JSON.stringify(report) + '\n', 'utf8');
+    } catch (e) {
+      console.warn('Could not persist lyrics report:', e.message);
+    }
+  }
+
+  res.status(201).json({ success: true, reportId: report.id });
 });
 
 // ============================================================================

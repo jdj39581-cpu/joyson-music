@@ -11,7 +11,6 @@ if (apiKey) {
 
 // In-Memory Caches for Instant (<5ms) Response Times
 const audioCache = new Map();
-const lyricsCache = new Map();
 const candidateVideoCache = new Map();
 
 // Fallback official verified public Spotify playlist IDs
@@ -1339,13 +1338,16 @@ async function searchLiveMusicCatalog(query, country = 'IN', limit = 40) {
       const durationMs = r.trackTimeMillis || 0;
       const mins = Math.floor(durationMs / 60000);
       const secs = Math.floor((durationMs % 60000) / 1000);
-      const durationFormatted = durationMs > 0 ? `${mins}:${secs < 10 ? '0' : ''}${secs}` : '3:30';
+      const durationFormatted = durationMs > 0 ? `${mins}:${secs < 10 ? '0' : ''}${secs}` : null;
 
       return {
         title: r.trackName,
         artist: r.artistName,
         album: r.collectionName || '',
         duration: durationFormatted,
+        durationMs: durationMs > 0 ? durationMs : null,
+        durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
+        durationKnown: durationMs > 0,
         streamCount: `${Math.floor(Math.random() * 300 + 150)}M Streams`,
         popularity: Math.floor(Math.random() * 15 + 85),
         reason: 'Trending from global catalog',
@@ -1480,7 +1482,10 @@ async function searchYouTubeMusicCatalog(query, limit = 15) {
       title: cleanTitle,
       artist,
       album: 'YouTube Official Embed',
-      duration: '3:30',
+      duration: null,
+      durationMs: null,
+      durationSeconds: null,
+      durationKnown: false,
       streamCount: 'YouTube Data API',
       popularity: 92,
       reason: 'Official YouTube Data API Result',
@@ -1511,7 +1516,7 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
       s.artist.toLowerCase().includes(qLower)
     );
     if (matched.length > 0) {
-      localMatches.push(...matched);
+      localMatches.push(...matched.map(s => ({ ...s, language: s.language || lang })));
     }
   }
 
@@ -1526,23 +1531,29 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
   const itunesUs = itunesUsRes.status === 'fulfilled' ? itunesUsRes.value : [];
   const ytTracks = ytRes.status === 'fulfilled' ? ytRes.value : [];
 
-  // Cross-match: if an Apple Music studio track matches a YouTube track, pre-fill youtubeVideoId
-  const ytVideoMap = new Map();
-  for (const yt of ytTracks) {
-    const k = normalizeTitle(yt.title);
-    if (k && !ytVideoMap.has(k)) {
-      ytVideoMap.set(k, yt.youtubeVideoId);
-    }
-  }
-
+  // Cross-match ONLY when title, primary artist, AND version tags agree (never by title alone!)
+  const { extractVersionTags } = require('./lyricsService');
+  const normArtistToken = (a) => (a || '').split(/,|&|\bfeat\.?\b|\bft\.?\b|\//i)[0].toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+  const versionsMatch = (t1, t2) => {
+    const a = [...extractVersionTags(t1)].sort().join(',');
+    const b = [...extractVersionTags(t2)].sort().join(',');
+    return a === b;
+  };
   const mergedStudio = [...itunesIn, ...itunesUs].map(track => {
-    const k = normalizeTitle(track.title);
-    if (ytVideoMap.has(k)) {
-      const vid = ytVideoMap.get(k);
+    const tk = normalizeTitle(track.title);
+    const ta = normArtistToken(track.artist);
+    const matchedYt = ytTracks.find(yt => {
+      if (!tk || normalizeTitle(yt.title) !== tk) return false;
+      if (!versionsMatch(track.title, yt.title)) return false;
+      const ya = normArtistToken(yt.artist);
+      if (!ta || !ya) return false;
+      return ya === ta || (ta.length >= 4 && ya.includes(ta)) || (ya.length >= 4 && ta.includes(ya));
+    });
+    if (matchedYt && matchedYt.youtubeVideoId) {
       return {
         ...track,
-        youtubeVideoId: vid,
-        candidateVideoIds: [vid]
+        youtubeVideoId: matchedYt.youtubeVideoId,
+        candidateVideoIds: [matchedYt.youtubeVideoId]
       };
     }
     return track;
@@ -1609,8 +1620,8 @@ const { getSynchronizedLyrics } = require('./lyricsService');
 /**
  * Fetch authentic, legitimate synchronized LRC lyrics (never AI-generated or hardcoded fake timestamps).
  */
-async function fetchTrackLyrics(title, artist = '', album = '', duration = null) {
-  return await getSynchronizedLyrics({ title, artist, album, duration });
+async function fetchTrackLyrics(title, artist = '', album = '', duration = null, language = '') {
+  return await getSynchronizedLyrics({ title, artist, album, duration, language });
 }
 
 /**
@@ -1645,7 +1656,7 @@ async function fetchRealTrackAudio(title, artist = '') {
         const durationMs = match.trackTimeMillis || 0;
         const mins = Math.floor(durationMs / 60000);
         const secs = Math.floor((durationMs % 60000) / 1000);
-        const durationFormatted = durationMs > 0 ? `${mins}:${secs < 10 ? '0' : ''}${secs}` : '3:30';
+        const durationFormatted = durationMs > 0 ? `${mins}:${secs < 10 ? '0' : ''}${secs}` : null;
 
         const audioResult = {
           realTitle: title,
@@ -1654,6 +1665,9 @@ async function fetchRealTrackAudio(title, artist = '') {
           artworkUrl: artwork,
           previewUrl: match.previewUrl || null,
           duration: durationFormatted,
+          durationMs: durationMs > 0 ? durationMs : null,
+          durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
+          durationKnown: durationMs > 0,
           appleMusicUrl: match.trackViewUrl || null,
         };
         audioCache.set(cacheKey, audioResult);
@@ -1668,7 +1682,10 @@ async function fetchRealTrackAudio(title, artist = '') {
     album: '',
     artworkUrl: null,
     previewUrl: null,
-    duration: '3:30',
+    duration: null,
+    durationMs: null,
+    durationSeconds: null,
+    durationKnown: false,
     appleMusicUrl: null,
   };
   audioCache.set(cacheKey, defaultResult);
@@ -1678,19 +1695,29 @@ async function fetchRealTrackAudio(title, artist = '') {
 /**
  * Ultra-Fast Synchronous Track Formatter (Zero-Delay Playlist Generation < 100ms)
  */
-function enrichTracksFast(tracks) {
+function enrichTracksFast(tracks, defaultLanguage = null) {
   return (tracks || []).map((t, idx) => {
     const songTitle = t.title;
     const songArtist = t.artist;
     const popScore = t.popularity || (100 - idx);
     const streams = t.streamCount || `${(popScore * 3.5).toFixed(0)}M Streams`;
     const ytQuery = encodeURIComponent(`${songTitle} ${songArtist} official song`);
+    const hasKnownDuration = Boolean(
+      t.durationKnown === true ||
+      (typeof t.durationSeconds === 'number' && t.durationSeconds > 5) ||
+      (typeof t.durationMs === 'number' && t.durationMs > 5000) ||
+      (typeof t.duration === 'string' && /^\d{1,2}:\d{2}$/.test(t.duration.trim()))
+    );
 
     return {
       title: songTitle,
       artist: songArtist,
       album: t.album || '',
-      duration: t.duration || '3:30',
+      language: t.language || defaultLanguage || null,
+      duration: hasKnownDuration ? t.duration : null,
+      durationMs: t.durationMs || null,
+      durationSeconds: t.durationSeconds || null,
+      durationKnown: hasKnownDuration,
       popularity: popScore,
       streamCount: streams,
       reason: t.reason || 'Popular Blockbuster DJ Hit',
@@ -1792,7 +1819,7 @@ async function analyzeMoodAndRecommend(mood, options = {}) {
     }
       
     const uniqueList = deduplicateTracks(combinedList);
-    const enrichedTracks = enrichTracksFast(uniqueList);
+    const enrichedTracks = enrichTracksFast(uniqueList, detectedLang);
 
     const langTitles = {
       kannada: "Kannada Blockbuster DJ Hits & Sandalwood Mix",

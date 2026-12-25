@@ -19,7 +19,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Languages
+  Languages,
+  Flag
 } from "lucide-react";
 
 function formatTime(seconds) {
@@ -56,14 +57,22 @@ export default function LyricsTheater({
   onToggleExpand,
   isFullscreen,
   onToggleFullscreen,
-  onClose
+  onClose,
+  onReportIncorrectLyrics = null
 }) {
   const containerRef = useRef(null);
   const fullscreenContainerRef = useRef(null);
   const activeLineRef = useRef(null);
   const fullscreenActiveLineRef = useRef(null);
   const [userScrollingPaused, setUserScrollingPaused] = useState(false);
+  const [showReportMenu, setShowReportMenu] = useState(false);
+  const [reportSubmitted, setReportSubmitted] = useState(false);
   const manualScrollTimerRef = useRef(null);
+
+  useEffect(() => {
+    setShowReportMenu(false);
+    setReportSubmitted(false);
+  }, [track?.title, track?.artist]);
 
   const adjustedTime = Math.max(0, (currentTime || 0) + (syncOffset || 0));
   const lines = lyricsState?.lyrics || [];
@@ -382,6 +391,52 @@ export default function LyricsTheater({
             >
               {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
             </button>
+
+            {onReportIncorrectLyrics && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowReportMenu(prev => !prev)}
+                  className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-all ${
+                    reportSubmitted
+                      ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/35"
+                      : "bg-white/5 hover:bg-rose-500/15 text-slate-300 hover:text-rose-200 border-white/10"
+                  }`}
+                  title="Report incorrect or mismatched lyrics"
+                >
+                  <Flag className="w-3 h-3" />
+                  <span className="hidden md:inline">{reportSubmitted ? "Reported" : "Report"}</span>
+                </button>
+                {showReportMenu && (
+                  <div className="absolute right-0 mt-1.5 w-48 rounded-xl bg-[#0b1222] border border-cyan-500/30 shadow-2xl p-1.5 z-40 space-y-0.5 text-left">
+                    <p className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Report incorrect lyrics
+                    </p>
+                    {[
+                      { id: "wrong_song", label: "Wrong song" },
+                      { id: "wrong_language", label: "Wrong language / script" },
+                      { id: "wrong_version", label: "Wrong version (live/remix)" },
+                      { id: "out_of_sync", label: "Out of sync" },
+                      { id: "missing_lyrics", label: "Missing lyrics" },
+                      { id: "other", label: "Other issue" }
+                    ].map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={async () => {
+                          setShowReportMenu(false);
+                          await onReportIncorrectLyrics(opt.id);
+                          setReportSubmitted(true);
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-slate-200 hover:bg-cyan-500/20 hover:text-white transition-colors"
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {onClose && (
               <button

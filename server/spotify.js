@@ -21,7 +21,7 @@ const SPOTIFY_SCOPES = [
 ].join(' ');
 
 function formatDurationMs(durationMs) {
-  if (!durationMs || isNaN(durationMs) || durationMs <= 0) return '3:30';
+  if (!durationMs || isNaN(durationMs) || durationMs <= 0) return null;
   const mins = Math.floor(durationMs / 60000);
   const secs = Math.floor((durationMs % 60000) / 1000);
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
@@ -43,9 +43,10 @@ function mapSpotifyTrackObject(t, fallbackArtwork, fallbackAlbumName = 'Spotify'
     title: t.name,
     artist: artistNames,
     album: t.album?.name || fallbackAlbumName,
-    duration: formatDurationMs(durationMs),
-    durationMs: durationMs || 210000,
-    durationSeconds: durationMs ? Math.round(durationMs / 1000) : 210,
+    duration: durationMs > 0 ? formatDurationMs(durationMs) : null,
+    durationMs: durationMs > 0 ? durationMs : null,
+    durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
+    durationKnown: durationMs > 0,
     streamCount: isLocal ? 'Local File' : 'Spotify Official',
     popularity: t.popularity || 85,
     reason: isLocal ? 'Local Spotify File' : 'Official Spotify Track',
@@ -271,9 +272,10 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
       title: t.title,
       artist: t.subtitle,
       album: title,
-      duration: formatDurationMs(durationMs),
-      durationMs: durationMs || 210000,
-      durationSeconds: durationMs ? Math.round(durationMs / 1000) : 210,
+      duration: durationMs > 0 ? formatDurationMs(durationMs) : null,
+      durationMs: durationMs > 0 ? durationMs : null,
+      durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
+      durationKnown: durationMs > 0,
       streamCount: 'Spotify Public',
       popularity: 98 - (i % 20),
       reason: 'Imported from Public Spotify Playlist',

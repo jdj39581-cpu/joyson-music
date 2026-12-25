@@ -975,23 +975,41 @@ export default function Player({
 
   // Automatically fetch Real-Time Synchronized Lyrics (LRCLIB LRC) whenever track changes
   const activeLyricsTrackKeyRef = useRef("");
+  const lastLyricsFetchedWithDurRef = useRef(false);
+  const trackMatchesRef = (candidate, target) => {
+    if (!candidate || !target) return false;
+    if (target.uri && candidate.uri) return candidate.uri === target.uri;
+    if (target.id && candidate.id) return candidate.id === target.id;
+    return (
+      (candidate.title || "").toLowerCase() === (target.title || "").toLowerCase() &&
+      (candidate.artist || "").toLowerCase() === (target.artist || "").toLowerCase()
+    );
+  };
+
   useEffect(() => {
     if (!activeTrack?.title) {
-      setLyricsState({ loading: false, found: false, synced: false, source: null, lyrics: [], variants: [], plainLines: [], message: null });
+      setLyricsState({ loading: false, found: false, synced: false, source: null, lyrics: [], variants: [], plainLines: [], message: null, diagnostics: null });
+      activeLyricsTrackKeyRef.current = "";
       return;
     }
 
-    const hasKnownDuration = Boolean(
+    const explicitKnown = activeTrack.durationKnown === true ||
       (typeof activeTrack.durationSeconds === "number" && activeTrack.durationSeconds > 5) ||
-      (typeof activeTrack.durationMs === "number" && activeTrack.durationMs > 5000) ||
-      (typeof activeTrack.duration === "string" && /^\d{1,2}:\d{2}$/.test(activeTrack.duration.trim()))
-    );
-    const durSec = hasKnownDuration
-      ? parseDurationToSeconds(activeTrack.duration, activeTrack.durationSeconds, activeTrack.durationMs)
+      (typeof activeTrack.durationMs === "number" && activeTrack.durationMs > 5000);
+    const hasReliableStringDur = activeTrack.durationKnown !== false &&
+      typeof activeTrack.duration === "string" &&
+      /^\d{1,2}:\d{2}$/.test(activeTrack.duration.trim());
+    // Never treat a 30s iTunes preview length as the full track duration
+    const playerLearnedDur = isPlaying && duration && (activePlaybackEngine === "youtube" ? duration > 15 : duration > 45)
+      ? Math.round(duration)
       : null;
-    const key = `${activeTrack.title}::${activeTrack.artist || ""}::${activeTrack.album || ""}::${durSec || "any"}`;
+    const durSec = (explicitKnown || hasReliableStringDur)
+      ? parseDurationToSeconds(activeTrack.duration, activeTrack.durationSeconds, activeTrack.durationMs)
+      : playerLearnedDur;
+    const key = `${activeTrack.title}::${activeTrack.artist || ""}::${activeTrack.album || ""}::${activeTrack.language || ""}::${durSec ? Math.round(durSec / 10) : "any"}`;
     if (activeLyricsTrackKeyRef.current === key) return;
     activeLyricsTrackKeyRef.current = key;
+    lastLyricsFetchedWithDurRef.current = Boolean(durSec);
 
     let cancelled = false;
     setActiveVariantIndex(-1);
@@ -1003,6 +1021,7 @@ export default function Player({
       artist: activeTrack.artist || "",
       album: activeTrack.album || ""
     });
+    if (activeTrack.language) params.set("language", String(activeTrack.language));
     if (durSec) params.set("duration", String(durSec));
 
     fetch(`/api/lyrics?${params.toString()}`)
@@ -1013,6 +1032,8 @@ export default function Player({
           loading: false,
           found: Boolean(data.found),
           synced: Boolean(data.synced),
+          instrumental: Boolean(data.instrumental),
+          ambiguityDetected: Boolean(data.ambiguityDetected),
           source: data.source || null,
           trackName: data.trackName || activeTrack.title,
           artistName: data.artistName || activeTrack.artist,
@@ -1021,11 +1042,14 @@ export default function Player({
           variants: Array.isArray(data.variants) ? data.variants : [],
           plainLines: Array.isArray(data.plainLines) ? data.plainLines : [],
           message: data.message || null,
+          diagnostics: data.diagnostics || null,
           primaryLyrics: Array.isArray(data.lyrics) ? data.lyrics : []
         });
       })
       .catch(() => {
         if (cancelled) return;
+        // Clear ref on network error so retrying this track can refetch cleanly
+        activeLyricsTrackKeyRef.current = "";
         setLyricsState({
           loading: false,
           found: false,
@@ -1034,12 +1058,44 @@ export default function Player({
           lyrics: [],
           variants: [],
           plainLines: [],
-          message: "Could not load synchronized lyrics right now."
+          message: "Lyrics unavailable right now. Please try again.",
+          diagnostics: null
         });
       });
 
     return () => { cancelled = true; };
-  }, [activeTrack?.title, activeTrack?.artist, activeTrack?.album, activeTrack?.duration]);
+  }, [activeTrack?.title, activeTrack?.artist, activeTrack?.album, activeTrack?.language, activeTrack?.duration, activeTrack?.durationKnown, isPlaying, duration, activePlaybackEngine]);
+
+  const handleReportIncorrectLyrics = async (reason = "other") => {
+    if (!activeTrack?.title) return;
+    const diag = lyricsState?.diagnostics || {};
+    const payload = {
+      reason,
+      title: activeTrack.title,
+      artist: activeTrack.artist || "",
+      album: activeTrack.album || "",
+      duration: diag.query?.duration ?? (duration && duration > 10 ? Math.round(duration) : null),
+      language: activeTrack.language || "",
+      lyricsProvider: diag.provider || lyricsState?.source || "LRCLIB",
+      searchQueries: diag.searchQueries || [],
+      selectedResult: diag.selectedResult || null,
+      cacheStatus: diag.cacheStatus || "unknown"
+    };
+    try {
+      const res = await fetch("/api/lyrics/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        showToast("Thanks! Incorrect lyrics report recorded for diagnostics.");
+      } else {
+        showToast("Could not submit lyrics report right now.");
+      }
+    } catch (e) {
+      showToast("Network error while submitting lyrics report.");
+    }
+  };
 
   const handleSelectLyricVariant = (variantIdx) => {
     setActiveVariantIndex(variantIdx);
@@ -1139,8 +1195,8 @@ export default function Player({
       .then(res => res.json())
       .then(data => {
         if (data.artworkUrl && (!track.artworkUrl || track.artworkUrl.includes('unsplash') || track.artworkUrl.includes('placeholder'))) {
-          setCurrentTrack(prev => (prev && prev.title.toLowerCase() === track.title.toLowerCase()) ? { ...prev, artworkUrl: data.artworkUrl } : prev);
-          setTracks(prev => prev.map(t => (t.title.toLowerCase() === track.title.toLowerCase()) ? { ...t, artworkUrl: data.artworkUrl } : t));
+          setCurrentTrack(prev => (trackMatchesRef(prev, track)) ? { ...prev, artworkUrl: data.artworkUrl } : prev);
+          setTracks(prev => prev.map(t => (trackMatchesRef(t, track)) ? { ...t, artworkUrl: data.artworkUrl } : t));
         }
       })
       .catch(() => {});
@@ -1155,8 +1211,8 @@ export default function Player({
           const data = await res.json();
           if (data.videoId) {
             videoId = data.videoId;
-            setTracks(prev => prev.map(t => (t.title.toLowerCase() === track.title.toLowerCase()) ? { ...t, youtubeVideoId: data.videoId, candidateVideoIds: data.videoIds } : t));
-            setCurrentTrack(prev => (prev && prev.title.toLowerCase() === track.title.toLowerCase()) ? { ...prev, youtubeVideoId: data.videoId, candidateVideoIds: data.videoIds } : prev);
+            setTracks(prev => prev.map(t => (trackMatchesRef(t, track)) ? { ...t, youtubeVideoId: data.videoId, candidateVideoIds: data.videoIds } : t));
+            setCurrentTrack(prev => (trackMatchesRef(prev, track)) ? { ...prev, youtubeVideoId: data.videoId, candidateVideoIds: data.videoIds } : prev);
           } else if (data.message) {
             ytUnavailableMsg = data.message;
           }
@@ -1757,6 +1813,7 @@ export default function Player({
           isFullscreen={isLyricsFullscreen}
           onToggleFullscreen={() => setIsLyricsFullscreen(prev => !prev)}
           onClose={() => setShowLyrics(false)}
+          onReportIncorrectLyrics={handleReportIncorrectLyrics}
         />
       )}
 
