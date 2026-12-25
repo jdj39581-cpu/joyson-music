@@ -20,22 +20,8 @@ const {
 const {
   getAccessToken,
   importSpotifyPlaylist,
-  getSpotifyPlaylist,
-  getSpotifyAuthUrl,
-  handleSpotifyCallback,
-  getUserSpotifyProfile,
-  getUserSpotifyPlaylists,
-  getUserSavedTracks,
-  getUserSavedAlbums,
-  refreshUserAccessToken,
   searchSpotifyTracks,
-  searchSpotifyCatalog,
-  addTracksToSpotifyPlaylist,
-  saveSpotifyTracksForUser,
-  getUserSpotifyDevices,
-  transferSpotifyPlayback,
-  createAndPopulateSpotifyPlaylist,
-  SPOTIFY_SCOPES
+  searchSpotifyCatalog
 } = require('./spotify');
 
 const {
@@ -51,12 +37,17 @@ const {
   issueUserSessionCookie,
   issueGuestSessionCookie,
   clearUserSessionCookie,
-  getSpotifyConnection,
-  setSpotifyConnection,
-  clearSpotifyConnection,
-  toSafeUser,
-  toSafeSpotify
+  toSafeUser
 } = require('./userStore');
+
+const INDEPENDENT_SPOTIFY_STATUS = {
+  connected: false,
+  spotifyAccountId: null,
+  profile: null,
+  hasPremium: false,
+  mode: 'independent',
+  oauthEnabled: false
+};
 
 const app = express();
 app.set('trust proxy', 1);
@@ -94,23 +85,15 @@ function createRateLimiter({ windowMs = 60 * 1000, max = 90, skipPaths = [] }) {
 app.use('/api/auth', createRateLimiter({ windowMs: 60 * 1000, max: 50, skipPaths: ['/me'] }));
 app.use('/api/spotify', createRateLimiter({ windowMs: 60 * 1000, max: 120 }));
 
-// Short-TTL (60s) per-user cache for Spotify user-playlists to avoid redundant API hits
-const userSpotifyPlaylistsCache = new Map();
-function invalidateUserPlaylistCache(ctxKey) {
-  const cacheId = ctxKey?.userId || ctxKey?.guestId;
-  if (cacheId) userSpotifyPlaylistsCache.delete(cacheId);
-}
-
 // Static assets & React dist serving
 const distPath = path.join(__dirname, '../client/dist');
 app.use('/assets', express.static(path.join(distPath, 'assets'), { maxAge: '1y', immutable: true }));
 app.use(express.static(distPath));
 
-// Proactively warm up app client token if credentials exist
-getAccessToken().catch(e => console.warn('Spotify initial auth check:', e.message));
+// Spotify OAuth/Premium account linking removed: AuraBeat operates independently.
+// Public Spotify playlist metadata import remains available via official oEmbed / public embed.
 
-// Short-lived CSRF OAuth state stores (10 min TTL)
-const pendingSpotifyStates = new Map();
+// Short-lived CSRF OAuth state stores for Google Login (10 min TTL)
 const pendingGoogleStates = new Map();
 const pendingGoogleLinks = new Map();
 
@@ -143,30 +126,6 @@ function isLoopbackUrl(urlStr) {
   return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(urlStr.trim());
 }
 
-function resolveSpotifyRedirectUri(req) {
-  const baseUrl = getBaseUrl(req);
-  const isLocal = isLoopbackUrl(baseUrl);
-  const envUri = process.env.SPOTIFY_REDIRECT_URI?.trim() || '';
-
-  if (!isLocal) {
-    if (envUri && !isLoopbackUrl(envUri)) {
-      return envUri;
-    }
-    if (envUri && isLoopbackUrl(envUri)) {
-      console.warn(`Ignoring loopback SPOTIFY_REDIRECT_URI (${envUri}) on non-local host (${baseUrl}).`);
-    }
-    return `${baseUrl}/api/spotify/callback`;
-  }
-
-  if (req?.query?.redirect_uri && typeof req.query.redirect_uri === 'string') {
-    const candidate = req.query.redirect_uri.trim();
-    if (isLoopbackUrl(candidate)) {
-      return candidate;
-    }
-  }
-  return `${baseUrl}/api/spotify/callback`;
-}
-
 function resolveGoogleRedirectUri(req) {
   const baseUrl = getBaseUrl(req);
   const isLocal = isLoopbackUrl(baseUrl);
@@ -183,72 +142,6 @@ function resolveGoogleRedirectUri(req) {
   }
 
   return `${baseUrl}/api/auth/google/callback`;
-}
-
-/**
- * Resolve & auto-refresh Spotify user access token for the current session
- */
-async function getValidUserSpotifyToken(sessionCtx, forceRefresh = false) {
-  const ctxKey = { userId: sessionCtx.user?.id || null, guestId: sessionCtx.guestId || null };
-  const conn = getSpotifyConnection(ctxKey);
-  if (!conn || !conn.connected || !conn.accessToken) return null;
-
-  const isExpiring = forceRefresh || (conn.expiresAt && Date.now() >= conn.expiresAt - 60 * 1000);
-  if (isExpiring && conn.refreshToken) {
-    try {
-      const refreshed = await refreshUserAccessToken(conn.refreshToken);
-      const updated = setSpotifyConnection(ctxKey, {
-        accessToken: refreshed.access_token,
-        refreshToken: refreshed.refresh_token || conn.refreshToken,
-        expiresAt: Date.now() + ((refreshed.expires_in || 3600) * 1000),
-        scope: refreshed.scope || conn.scope,
-        profile: conn.profile
-      });
-      return updated?.accessToken || refreshed.access_token;
-    } catch (err) {
-      console.warn('Spotify token refresh failed:', err.response?.data || err.message);
-      if (forceRefresh) {
-        clearSpotifyConnection(ctxKey);
-        return null;
-      }
-    }
-  }
-  return conn.accessToken;
-}
-
-/**
- * Helper to execute a Spotify user API function with automatic 401 refresh & retry
- */
-async function withUserSpotifyToken(req, res, fn) {
-  const sessionCtx = getSessionContext(req, res, false);
-  const bearerHeader = req.headers['authorization'];
-  const fallbackHeaderToken = (bearerHeader && bearerHeader.startsWith('Bearer ')) ? bearerHeader.slice(7) : null;
-
-  let token = await getValidUserSpotifyToken(sessionCtx, false);
-  if (!token) token = fallbackHeaderToken;
-  if (!token) {
-    const err = new Error('Spotify account is not connected.');
-    err.statusCode = 401;
-    err.code = 'SPOTIFY_NOT_CONNECTED';
-    throw err;
-  }
-
-  try {
-    return await fn(token, sessionCtx);
-  } catch (err) {
-    const status = err.response?.status || err.statusCode;
-    if (status === 401) {
-      const freshToken = await getValidUserSpotifyToken(sessionCtx, true);
-      if (freshToken && freshToken !== token) {
-        return await fn(freshToken, sessionCtx);
-      }
-      const expiredErr = new Error('Spotify session expired. Please reconnect your Spotify account.');
-      expiredErr.statusCode = 401;
-      expiredErr.code = 'SPOTIFY_TOKEN_EXPIRED';
-      throw expiredErr;
-    }
-    throw err;
-  }
 }
 
 // ============================================================================
@@ -280,13 +173,11 @@ app.get('/api/network-info', (req, res) => {
 
 app.get('/api/auth/me', (req, res) => {
   const sessionCtx = getSessionContext(req, res, true);
-  const ctxKey = { userId: sessionCtx.user?.id || null, guestId: sessionCtx.guestId || null };
-  const spotifyConn = getSpotifyConnection(ctxKey);
 
   res.json({
     authenticated: Boolean(sessionCtx.user),
     user: toSafeUser(sessionCtx.user),
-    spotify: toSafeSpotify(spotifyConn),
+    spotify: { connected: false, spotifyAccountId: null, profile: null, hasPremium: false, mode: 'independent', oauthEnabled: false },
     googleOAuthEnabled: Boolean(process.env.GOOGLE_CLIENT_ID),
     googleFullOAuthEnabled: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
     googleClientId: process.env.GOOGLE_CLIENT_ID || null,
@@ -323,7 +214,7 @@ app.post('/api/auth/signup', (req, res) => {
     issueUserSessionCookie(res, user, req);
     res.status(201).json({
       user: toSafeUser(user),
-      spotify: toSafeSpotify(user.spotify)
+      spotify: { ...INDEPENDENT_SPOTIFY_STATUS }
     });
   } catch (err) {
     const msg = err.message || 'Could not create account.';
@@ -353,7 +244,7 @@ app.post('/api/auth/login', (req, res) => {
   issueUserSessionCookie(res, user, req);
   res.json({
     user: toSafeUser(user),
-    spotify: toSafeSpotify(user.spotify)
+    spotify: { ...INDEPENDENT_SPOTIFY_STATUS }
   });
 });
 
@@ -523,7 +414,7 @@ app.post('/api/auth/google', async (req, res) => {
     res.json({
       user: toSafeUser(authResult.user),
       isNewUser: authResult.isNewUser,
-      spotify: toSafeSpotify(authResult.user.spotify) // Completely independent of Google Sign-In
+      spotify: { ...INDEPENDENT_SPOTIFY_STATUS }
     });
   } catch (err) {
     console.error('Google ID token verification error:', err.response?.data || err.message);
@@ -566,7 +457,7 @@ app.post('/api/auth/google/link', (req, res) => {
     issueUserSessionCookie(res, linkedUser, req);
     res.json({
       user: toSafeUser(linkedUser),
-      spotify: toSafeSpotify(linkedUser.spotify)
+      spotify: { ...INDEPENDENT_SPOTIFY_STATUS }
     });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Failed to link Google account.' });
@@ -612,466 +503,152 @@ app.get('/api/track-audio', async (req, res) => {
   }
 });
 
+app.get('/api/youtube/config', (req, res) => {
+  const enabled = Boolean(process.env.YOUTUBE_API_KEY?.trim());
+  res.json({
+    enabled,
+    provider: 'youtube_data_api_v3',
+    message: enabled
+      ? 'Official YouTube Data API v3 search enabled.'
+      : 'YOUTUBE_API_KEY is not configured. Using iTunes audio previews and manual YouTube links.'
+  });
+});
+
 app.get('/api/candidate-videos', async (req, res) => {
   const { title, artist } = req.query;
   if (!title) return res.status(400).json({ error: 'Title is required' });
 
   try {
-    const videoIds = await getCandidateVideoIds(title, artist || '');
-    res.json({ videoIds, videoId: videoIds[0] || null });
+    const result = await getCandidateVideoIds(title, artist || '');
+    if (Array.isArray(result)) {
+      return res.json({
+        videoIds: result,
+        videoId: result[0] || null,
+        available: result.length > 0,
+        reason: result.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
+        message: null
+      });
+    }
+    res.json({
+      videoIds: result.videoIds || [],
+      videoId: result.videoId || null,
+      available: Boolean(result.available),
+      reason: result.reason || null,
+      message: result.message || null
+    });
   } catch (err) {
-    res.status(500).json({ error: 'Could not fetch candidate video IDs' });
+    res.status(500).json({
+      error: 'Could not look up official YouTube videos.',
+      videoIds: [],
+      videoId: null,
+      available: false,
+      reason: 'YOUTUBE_API_ERROR',
+      message: 'YouTube Data API search failed.'
+    });
   }
 });
 
 // ============================================================================
-// SPOTIFY OAUTH 2.0, PLAYLISTS & SUPPORTED PLAYBACK
+// SPOTIFY PUBLIC PLAYLIST IMPORT (Independent — No OAuth / No Premium Required)
 // ============================================================================
 
-let lastSpotifyOAuthStatus = {
-  stage: 'idle',
-  redirectUri: null,
-  statusCode: null,
-  error: null,
-  timestamp: null
+const spotifyRemovedHandler = (req, res) => {
+  res.status(410).json({
+    error: 'Spotify account linking and Premium playback have been removed. AuraBeat works independently with public playlist import.',
+    code: 'SPOTIFY_OAUTH_REMOVED',
+    oauthEnabled: false,
+    premiumRequired: false
+  });
 };
 
 app.get('/api/spotify/config', (req, res) => {
-  const redirectUri = resolveSpotifyRedirectUri(req);
   res.json({
-    configured: Boolean(process.env.SPOTIFY_CLIENT_ID?.trim()),
-    hasClientSecret: Boolean(process.env.SPOTIFY_CLIENT_SECRET?.trim()),
-    redirectUri,
-    envRedirectUri: process.env.SPOTIFY_REDIRECT_URI?.trim() || null,
-    scopes: SPOTIFY_SCOPES.split(' '),
-    lastOAuthStatus: lastSpotifyOAuthStatus,
-    dashboardUrl: 'https://developer.spotify.com/dashboard'
+    mode: 'public_import_only',
+    oauthEnabled: false,
+    premiumRequired: false,
+    configured: false,
+    message: 'AuraBeat works independently of Spotify Premium. Public Spotify playlist links can be imported without logging in.'
   });
 });
 
-app.get('/api/spotify/login', (req, res) => {
-  try {
-    if (!process.env.SPOTIFY_CLIENT_ID?.trim() || !process.env.SPOTIFY_CLIENT_SECRET?.trim()) {
-      throw new Error('Spotify OAuth credentials (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET) are missing in server .env');
-    }
-    const sessionCtx = getSessionContext(req, res, true);
-    const redirectUri = resolveSpotifyRedirectUri(req);
-    const returnUrl = req.headers['referer'] || getBaseUrl(req) + '/';
+// Explicitly return 410 Gone JSON for removed legacy OAuth / linking / Premium routes
+app.get('/api/spotify/login', spotifyRemovedHandler);
+app.get('/api/spotify/callback', spotifyRemovedHandler);
+app.get('/callback', spotifyRemovedHandler);
+app.post('/api/spotify/disconnect', spotifyRemovedHandler);
+app.get('/api/spotify/token', spotifyRemovedHandler);
+app.get('/api/spotify/user-playlists', spotifyRemovedHandler);
+app.get('/api/spotify/saved-tracks', spotifyRemovedHandler);
+app.get('/api/spotify/saved-albums', spotifyRemovedHandler);
+app.post('/api/spotify/playlists/:id/items', spotifyRemovedHandler);
+app.put('/api/spotify/saved-tracks', spotifyRemovedHandler);
+app.get('/api/spotify/devices', spotifyRemovedHandler);
+app.put('/api/spotify/transfer', spotifyRemovedHandler);
+app.put('/api/spotify/play', spotifyRemovedHandler);
+app.post('/api/spotify/playlists/save', spotifyRemovedHandler);
 
-    prunePendingStates(pendingSpotifyStates);
-    const state = crypto.randomBytes(16).toString('hex');
-    const codeVerifier = crypto.randomBytes(32).toString('base64url');
-    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-
-    pendingSpotifyStates.set(state, {
-      redirectUri,
-      returnUrl,
-      codeVerifier,
-      userId: sessionCtx.user?.id || null,
-      guestId: sessionCtx.guestId || null,
-      createdAt: Date.now()
-    });
-
-    lastSpotifyOAuthStatus = {
-      stage: 'authorize_redirect',
-      redirectUri,
-      statusCode: null,
-      error: null,
-      timestamp: new Date().toISOString()
-    };
-
-    const url = getSpotifyAuthUrl(redirectUri, state, codeChallenge);
-    res.redirect(url);
-  } catch (err) {
-    lastSpotifyOAuthStatus = {
-      stage: 'login_init',
-      redirectUri: resolveSpotifyRedirectUri(req),
-      statusCode: 500,
-      error: err.message || 'Spotify OAuth configuration error',
-      timestamp: new Date().toISOString()
-    };
-    const base = getBaseUrl(req);
-    res.redirect(`${base}/?spotify_error=${encodeURIComponent(err.message || 'Spotify OAuth configuration error')}`);
-  }
-});
-
-function formatSpotifyOAuthError(err, stage, redirectUri) {
-  if (err.code === 'SPOTIFY_ACCOUNT_ALREADY_LINKED') {
-    return err.message;
-  }
-  const status = err.response?.status;
-  const data = err.response?.data;
-  const rawDesc =
-    data?.error_description ||
-    data?.error?.message ||
-    (typeof data === 'string' ? data : null) ||
-    err.message ||
-    'Spotify authorization failed.';
-
-  const lower = String(`${data?.error || ''} ${rawDesc}`).toLowerCase();
-  if (lower.includes('redirect_uri') || lower.includes('invalid redirect')) {
-    return `Spotify Redirect URI mismatch (${redirectUri}). Add this exact URL in Spotify Developer Dashboard -> Settings -> Redirect URIs.`;
-  }
-  if (lower.includes('invalid_client') || lower.includes('invalid client')) {
-    return 'Invalid Spotify Client ID or Client Secret. Check SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in server environment.';
-  }
-  if (status === 403 || lower.includes('not registered') || lower.includes('developer dashboard')) {
-    if (lower.includes('premium')) {
-      return `Spotify blocked access (403: ${rawDesc}). In Spotify Development Mode, the app owner must have an active Spotify Premium subscription.`;
-    }
-    return `Spotify blocked access (403: ${rawDesc}). In Spotify Developer Dashboard -> Settings -> User Management, add this Spotify account email while the app is in Development Mode.`;
-  }
-  if (stage === 'token_exchange') {
-    return `Spotify token exchange failed (${status || 'network'}): ${rawDesc}`;
-  }
-  return `Spotify connection failed at ${stage} (${status || 'error'}): ${rawDesc}`;
-}
-
-const handleSpotifyCallbackRoute = async (req, res) => {
-  const { code, error, state } = req.query;
-  const savedState = state ? pendingSpotifyStates.get(state) : null;
-  if (state) pendingSpotifyStates.delete(state);
-
-  const returnUrl = savedState?.returnUrl || getBaseUrl(req) + '/';
-  const cleanReturn = returnUrl.split('#')[0].split('?')[0];
-
-  if (error) {
-    lastSpotifyOAuthStatus = {
-      stage: 'spotify_authorize_callback',
-      redirectUri: savedState?.redirectUri || resolveSpotifyRedirectUri(req),
-      statusCode: 400,
-      error: String(error),
-      timestamp: new Date().toISOString()
-    };
-    return res.redirect(`${cleanReturn}?spotify_error=${encodeURIComponent(`Spotify denied authorization: ${error}`)}`);
-  }
-
-  if (!code || !savedState) {
-    lastSpotifyOAuthStatus = {
-      stage: 'state_validation',
-      redirectUri: resolveSpotifyRedirectUri(req),
-      statusCode: 400,
-      error: !code ? 'Missing authorization code' : 'Invalid or expired OAuth state',
-      timestamp: new Date().toISOString()
-    };
-    return res.redirect(`${cleanReturn}?spotify_error=${encodeURIComponent('Spotify authorization session expired or invalid. Please click Connect Spotify again.')}`);
-  }
-
-  let stage = 'token_exchange';
-  try {
-    const tokenData = await handleSpotifyCallback(code, savedState.redirectUri, savedState.codeVerifier);
-
-    stage = 'fetch_profile';
-    const profile = await getUserSpotifyProfile(tokenData.access_token);
-
-    // Determine target user/guest context and prevent cross-account session hijacking mid-OAuth
-    const currentCtx = getSessionContext(req, res, false);
-    if (savedState.userId && currentCtx.user && currentCtx.user.id !== savedState.userId) {
-      const mismatchErr = new Error('Your AuraBeat account changed during Spotify authorization. Please try connecting Spotify again.');
-      mismatchErr.statusCode = 409;
-      mismatchErr.code = 'AURABEAT_SESSION_MISMATCH';
-      throw mismatchErr;
-    }
-    const resolvedUser = currentCtx.user || (savedState.userId ? findUserById(savedState.userId) : null);
-    let resolvedGuestId = currentCtx.guestId || savedState.guestId || null;
-
-    if (resolvedUser) {
-      issueUserSessionCookie(res, resolvedUser, req);
-    } else {
-      if (!resolvedGuestId) {
-        resolvedGuestId = 'gst_' + crypto.randomUUID();
-      }
-      issueGuestSessionCookie(res, resolvedGuestId, req);
-    }
-
-    stage = 'save_connection';
-    setSpotifyConnection(
-      { userId: resolvedUser?.id || null, guestId: resolvedGuestId },
-      {
-        accessToken: tokenData.access_token,
-        refreshToken: tokenData.refresh_token || null,
-        expiresAt: Date.now() + ((tokenData.expires_in || 3600) * 1000),
-        scope: tokenData.scope || '',
-        profile
-      }
-    );
-    invalidateUserPlaylistCache({ userId: resolvedUser?.id, guestId: resolvedGuestId });
-
-    lastSpotifyOAuthStatus = {
-      stage: 'connected',
-      redirectUri: savedState.redirectUri,
-      statusCode: 200,
-      error: null,
-      timestamp: new Date().toISOString()
-    };
-    console.log(`Spotify OAuth connected cleanly for "${profile.displayName}" (${profile.product}) via ${savedState.redirectUri}`);
-
-    res.redirect(`${cleanReturn}#spotify_connected=1`);
-  } catch (err) {
-    const msg = formatSpotifyOAuthError(err, stage, savedState.redirectUri);
-    lastSpotifyOAuthStatus = {
-      stage,
-      redirectUri: savedState.redirectUri,
-      statusCode: err.response?.status || 500,
-      error: msg,
-      timestamp: new Date().toISOString()
-    };
-    console.error(`Spotify callback error [${stage}] (redirectUri=${savedState.redirectUri}):`, err.response?.status, err.response?.data || err.message);
-    res.redirect(`${cleanReturn}?spotify_error=${encodeURIComponent(msg)}`);
-  }
-};
-
-app.get('/api/spotify/callback', handleSpotifyCallbackRoute);
-app.get('/callback', handleSpotifyCallbackRoute);
-
-app.post('/api/spotify/disconnect', (req, res) => {
-  const sessionCtx = getSessionContext(req, res, false);
-  const key = { userId: sessionCtx.user?.id || null, guestId: sessionCtx.guestId || null };
-  clearSpotifyConnection(key);
-  invalidateUserPlaylistCache(key);
-  res.json({ success: true, spotify: { connected: false, spotifyAccountId: null, profile: null, hasPremium: false } });
-});
-
-// Returns refreshed short-lived Spotify token strictly for Premium Web Playback SDK initialization
-app.get('/api/spotify/token', async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  try {
-    const data = await withUserSpotifyToken(req, res, async (token, ctx) => {
-      const conn = getSpotifyConnection({ userId: ctx.user?.id, guestId: ctx.guestId });
-      const product = (conn?.profile?.product || 'free').toLowerCase();
-      if (product !== 'premium') {
-        const freeErr = new Error('Spotify Web Playback SDK requires a Spotify Premium subscription.');
-        freeErr.statusCode = 403;
-        freeErr.code = 'SPOTIFY_PREMIUM_REQUIRED';
-        throw freeErr;
-      }
-      return {
-        accessToken: token,
-        expiresAt: conn?.expiresAt || (Date.now() + 3000 * 1000),
-        product,
-        hasPremium: true
-      };
-    });
-    res.json(data);
-  } catch (err) {
-    res.status(err.statusCode || 401).json({
-      error: err.message,
-      code: err.code || 'SPOTIFY_NOT_CONNECTED',
-      requiresPremium: err.code === 'SPOTIFY_PREMIUM_REQUIRED'
-    });
-  }
-});
-
-// Fetch ALL connected user Spotify playlists (paginated, cached 60s, ?refresh=1 bypasses)
-app.get('/api/spotify/user-playlists', async (req, res) => {
-  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-  try {
-    const playlists = await withUserSpotifyToken(req, res, async (token, ctx) => {
-      const cacheKey = ctx.user?.id || ctx.guestId;
-      if (!forceRefresh && cacheKey) {
-        const cached = userSpotifyPlaylistsCache.get(cacheKey);
-        if (cached && Date.now() - cached.at < 60 * 1000) {
-          return cached.playlists;
-        }
-      }
-
-      const [userPlRes, likedRes] = await Promise.allSettled([
-        getUserSpotifyPlaylists(token),
-        getUserSavedTracks(token, 1)
-      ]);
-      if (userPlRes.status === 'rejected') {
-        throw userPlRes.reason;
-      }
-      const list = [...(userPlRes.value || [])];
-      if (likedRes.status === 'fulfilled' && likedRes.value && Array.isArray(likedRes.value.tracks) && likedRes.value.tracks.length > 0) {
-        list.unshift({
-          ...likedRes.value,
-          trackCount: likedRes.value.tracks.length,
-          tracksCount: likedRes.value.tracks.length
-        });
-      }
-      if (cacheKey) {
-        userSpotifyPlaylistsCache.set(cacheKey, { at: Date.now(), playlists: list });
-      }
-      return list;
-    });
-    res.json({ playlists });
-  } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    const rawDetail = err.response?.data?.error?.message || (typeof err.response?.data === 'string' ? err.response.data : null) || err.message;
-    console.error(`Spotify /api/spotify/user-playlists error (${status}):`, rawDetail);
-    const msg = status === 403
-      ? `Spotify API returned 403 (${rawDetail || 'Access denied'}). Verify your Spotify account is added under Developer Dashboard -> Settings -> User Management and has required scopes.`
-      : (rawDetail || 'Failed to fetch user Spotify playlists');
-    res.status(status).json({ error: msg, code: err.code });
-  }
-});
-
-// Fetch user's Liked Songs directly from Spotify
-app.get('/api/spotify/saved-tracks', async (req, res) => {
-  try {
-    const playlist = await withUserSpotifyToken(req, res, async (token) => {
-      return await getUserSavedTracks(token);
-    });
-    res.json({ playlist });
-  } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    res.status(status).json({ error: err.message || 'Could not fetch Spotify Liked Songs', code: err.code });
-  }
-});
-
-// Fetch user's Saved Albums directly from Spotify
-app.get('/api/spotify/saved-albums', async (req, res) => {
-  try {
-    const albums = await withUserSpotifyToken(req, res, async (token) => {
-      return await getUserSavedAlbums(token);
-    });
-    res.json({ albums });
-  } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    res.status(status).json({ error: err.message || 'Could not fetch Spotify Saved Albums', code: err.code });
-  }
-});
-
-// Search real Spotify Tracks, Artists & Albums using authorized token (or app token fallback)
+// Search catalog: uses Spotify client-credentials search if available, otherwise universal catalog
 app.get('/api/spotify/search', async (req, res) => {
   const q = (req.query.q || '').trim();
-  if (!q) return res.json({ tracks: [], artists: [], albums: [] });
+  if (!q) return res.json({ tracks: [], artists: [], albums: [], source: 'universal' });
 
   try {
-    const sessionCtx = getSessionContext(req, res, false);
-    let token = await getValidUserSpotifyToken(sessionCtx, false);
-    if (!token) token = await getAccessToken();
-    if (!token) {
-      return res.status(503).json({ error: 'Spotify search unavailable: missing authorization.' });
+    const token = await getAccessToken();
+    if (token) {
+      const results = await searchSpotifyCatalog(q, token, 12);
+      return res.json({ ...results, source: 'spotify' });
     }
-    const results = await searchSpotifyCatalog(q, token, 12);
-    res.json(results);
   } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    res.status(status).json({ error: err.response?.data?.error?.message || err.message || 'Spotify search failed' });
+    console.warn('Spotify catalog search unavailable, using universal catalog:', err.response?.status || err.message);
   }
-});
 
-// Add track URIs to an existing Spotify playlist owned by the user
-app.post('/api/spotify/playlists/:id/items', async (req, res) => {
-  const { id } = req.params;
-  const { uris = [] } = req.body || {};
-  if (!id || !Array.isArray(uris) || uris.length === 0) {
-    return res.status(400).json({ error: 'Playlist ID and Spotify track URIs are required.' });
-  }
   try {
-    const result = await withUserSpotifyToken(req, res, async (token, ctx) => {
-      const resAdd = await addTracksToSpotifyPlaylist(token, id.trim(), uris);
-      invalidateUserPlaylistCache({ userId: ctx.user?.id, guestId: ctx.guestId });
-      return resAdd;
-    });
-    res.status(201).json({ success: true, ...result });
+    const universal = await searchUniversalMusicCatalog(q, 20);
+    res.json({ tracks: universal || [], artists: [], albums: [], source: 'universal' });
   } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    res.status(status).json({ success: false, code: err.code, error: err.response?.data?.error?.message || err.message });
+    res.status(500).json({ error: 'Search failed. Please try again.' });
   }
 });
 
-// Save track IDs/URIs to the connected user's Spotify Liked Library
-app.put('/api/spotify/saved-tracks', async (req, res) => {
-  const { trackIds = [] } = req.body || {};
-  if (!Array.isArray(trackIds) || trackIds.length === 0) {
-    return res.status(400).json({ error: 'Spotify trackIds are required.' });
-  }
-  try {
-    const result = await withUserSpotifyToken(req, res, async (token, ctx) => {
-      const saved = await saveSpotifyTracksForUser(token, trackIds);
-      invalidateUserPlaylistCache({ userId: ctx.user?.id, guestId: ctx.guestId });
-      return saved;
-    });
-    res.json({ success: true, ...result });
-  } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    res.status(status).json({ success: false, code: err.code, error: err.response?.data?.error?.message || err.message });
-  }
-});
-
-// Fetch connected user's active Spotify Connect playback devices
-app.get('/api/spotify/devices', async (req, res) => {
-  try {
-    const devices = await withUserSpotifyToken(req, res, (token) => getUserSpotifyDevices(token));
-    res.json({ devices });
-  } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    res.status(status).json({ error: err.response?.data?.error?.message || err.message, code: err.code });
-  }
-});
-
-// Transfer Spotify playback to a selected device (Premium required)
-app.put('/api/spotify/transfer', async (req, res) => {
-  const { deviceId, play = true } = req.body || {};
-  if (!deviceId) return res.status(400).json({ error: 'deviceId is required.' });
-  try {
-    await withUserSpotifyToken(req, res, (token) => transferSpotifyPlayback(token, deviceId, play));
-    res.json({ success: true });
-  } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    res.status(status).json({ error: err.response?.data?.error?.message || err.message, code: err.code });
-  }
-});
-
-// Fetch Spotify Playlist by ID (using user session token if connected, fallback to public embed)
+// Fetch Public Spotify Playlist metadata & embed tracks by ID (no OAuth required)
 app.get('/api/spotify/playlist/:id', async (req, res) => {
   const { id } = req.params;
   if (!id || !id.trim()) {
-    return res.status(400).json({ error: 'Spotify playlist ID is required' });
+    return res.status(400).json({ error: 'Spotify playlist ID is required.', code: 'INVALID_SPOTIFY_URL' });
   }
 
   try {
-    const sessionCtx = getSessionContext(req, res, false);
-    const sessionToken = await getValidUserSpotifyToken(sessionCtx, false);
-    const playlist = sessionToken
-      ? await withUserSpotifyToken(req, res, (tok) => getSpotifyPlaylist(id.trim(), tok))
-      : await getSpotifyPlaylist(id.trim(), null);
-
+    const playlist = await importSpotifyPlaylist(id.trim());
     res.json({ playlist });
   } catch (err) {
-    console.error('Spotify playlist fetch error:', err.response?.data || err.message);
-    try {
-      // Fallback for public playlists if user token failed
-      const publicPl = await importSpotifyPlaylist(id.trim());
-      return res.json({ playlist: publicPl });
-    } catch (fallbackErr) {
-      const status = err.response?.status || 500;
-      res.status(status).json({ error: 'Could not fetch Spotify playlist. Private playlists require connecting your Spotify account.' });
-    }
+    console.warn('Public Spotify playlist fetch error:', err.message);
+    res.status(err.statusCode || 422).json({
+      error: err.message || 'Could not retrieve this public Spotify playlist.',
+      code: err.code || 'SPOTIFY_PLAYLIST_UNAVAILABLE'
+    });
   }
 });
 
-// Import ANY Spotify Playlist URL
+// Import ANY Public Spotify Playlist URL (strict validation, no OAuth required, zero fake tracks)
 app.post('/api/spotify/import', async (req, res) => {
   const { url } = req.body || {};
-  if (!url || !url.trim()) {
-    return res.status(400).json({ error: 'Spotify playlist URL is required' });
+  if (!url || !String(url).trim()) {
+    return res.status(400).json({ error: 'Please paste a public Spotify playlist URL.', code: 'INVALID_SPOTIFY_URL' });
   }
 
   try {
-    const sessionCtx = getSessionContext(req, res, false);
-    const userToken = await getValidUserSpotifyToken(sessionCtx, false);
-    let playlist;
-    if (userToken) {
-      try {
-        playlist = await withUserSpotifyToken(req, res, (tok) => getSpotifyPlaylist(url.trim(), tok));
-      } catch (e) {
-        playlist = await importSpotifyPlaylist(url.trim());
-      }
-    } else {
-      playlist = await importSpotifyPlaylist(url.trim());
-    }
+    const playlist = await importSpotifyPlaylist(String(url).trim());
     res.json({ playlist });
   } catch (err) {
-    console.error('Spotify import error:', err.message);
-    res.status(500).json({ error: 'Could not import Spotify playlist. Check the URL and ensure the playlist is public (or connect your Spotify account).' });
+    console.warn('Public Spotify import error:', err.message);
+    res.status(err.statusCode || 422).json({
+      error: err.message || 'Could not import this Spotify playlist. Make sure it is a valid Public playlist URL.',
+      code: err.code || 'SPOTIFY_PLAYLIST_UNAVAILABLE'
+    });
   }
 });
 
-// Resolve real Spotify Track URIs for AI Mood recommendations when user is connected
+// Best-effort Spotify metadata lookup (optional app token only; never blocks playback)
 app.post('/api/spotify/resolve-tracks', async (req, res) => {
   const { tracks } = req.body || {};
   if (!Array.isArray(tracks) || tracks.length === 0) {
@@ -1079,9 +656,7 @@ app.post('/api/spotify/resolve-tracks', async (req, res) => {
   }
 
   try {
-    const sessionCtx = getSessionContext(req, res, false);
-    const userToken = await getValidUserSpotifyToken(sessionCtx, false);
-    const token = userToken || (await getAccessToken());
+    const token = await getAccessToken();
     if (!token) return res.json({ resolved: [] });
 
     const subset = tracks.slice(0, 12);
@@ -1109,80 +684,6 @@ app.post('/api/spotify/resolve-tracks', async (req, res) => {
     res.json({ resolved: results });
   } catch (err) {
     res.json({ resolved: [] });
-  }
-});
-
-// Start/Transfer Spotify Playback via Official Connect API (Premium required by Spotify)
-app.put('/api/spotify/play', async (req, res) => {
-  const { deviceId, uris, positionMs = 0 } = req.body || {};
-  if (!deviceId || !Array.isArray(uris) || uris.length === 0) {
-    return res.status(400).json({ error: 'deviceId and uris are required for Spotify playback.' });
-  }
-
-  try {
-    await withUserSpotifyToken(req, res, async (token) => {
-      await axios.put(
-        `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`,
-        { uris, position_ms: Math.max(0, Math.round(positionMs)) },
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          timeout: 6000
-        }
-      );
-    });
-    res.json({ success: true });
-  } catch (err) {
-    const status = err.response?.status || 500;
-    const msg = err.response?.data?.error?.message || err.message || 'Spotify playback failed';
-    res.status(status).json({ error: msg, reason: err.response?.data?.error?.reason || null });
-  }
-});
-
-// Save a playlist genuinely to user's connected Spotify account (ONLY confirms success on HTTP 201)
-app.post('/api/spotify/playlists/save', async (req, res) => {
-  const { name, description, tracks = [], isPublic = false } = req.body || {};
-  if (!name) return res.status(400).json({ error: 'Playlist name is required.' });
-
-  try {
-    const result = await withUserSpotifyToken(req, res, async (token, ctx) => {
-      const conn = getSpotifyConnection({ userId: ctx.user?.id, guestId: ctx.guestId });
-      const spotifyUserId = conn?.profile?.id || (await getUserSpotifyProfile(token)).id;
-
-      // Resolve any missing URIs
-      const uris = [];
-      for (const t of tracks.slice(0, 50)) {
-        if (t.spotifyUri && t.spotifyUri.startsWith('spotify:track:')) {
-          uris.push(t.spotifyUri);
-        } else {
-          const matches = await searchSpotifyTracks(`${t.title} ${t.artist || ''}`, token, 1);
-          if (matches[0]?.spotifyUri) uris.push(matches[0].spotifyUri);
-        }
-      }
-
-      if (uris.length === 0) {
-        const noUrisErr = new Error('Could not resolve Spotify track URIs for these songs.');
-        noUrisErr.statusCode = 400;
-        throw noUrisErr;
-      }
-
-      const created = await createAndPopulateSpotifyPlaylist(token, spotifyUserId, {
-        name,
-        description,
-        trackUris: uris,
-        isPublic
-      });
-      invalidateUserPlaylistCache({ userId: ctx.user?.id, guestId: ctx.guestId });
-      return created;
-    });
-
-    res.status(201).json({ success: true, playlist: result });
-  } catch (err) {
-    const status = err.response?.status || err.statusCode || 500;
-    const apiErr = err.response?.data?.error?.message || err.message || 'Failed to save playlist to Spotify.';
-    res.status(status).json({ success: false, code: err.code, error: apiErr });
   }
 });
 

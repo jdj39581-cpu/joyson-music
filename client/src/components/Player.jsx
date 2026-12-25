@@ -51,7 +51,6 @@ import {
   AlertCircle
 } from "lucide-react";
 import LyricsTheater from "./LyricsTheater.jsx";
-import useSpotifyWebPlayback from "../hooks/useSpotifyWebPlayback.js";
 
 function parseDurationToSeconds(durationStr, durationSeconds, durationMs) {
   if (typeof durationSeconds === "number" && durationSeconds > 5) return durationSeconds;
@@ -506,14 +505,7 @@ export default function Player({
   playlist, 
   onRefreshPlaylist, 
   userPlaylists = [], 
-  spotifyStatus = { connected: false, profile: null, hasPremium: false },
-  spotifyUserPlaylists = [],
-  spotifySyncError = null,
-  syncingSpotify = false,
-  onRefreshSpotifyPlaylists = null,
-  onSelectSpotifyPlaylist = null,
-  onOpenSpotifyModal = null,
-  onSavePlaylistToSpotify = null,
+  onOpenImportModal = null,
   autoShowLyrics = true,
   onSelectLanguage, 
   onAddTrackToPlaylist, 
@@ -545,10 +537,10 @@ export default function Player({
   const [isMuted, setIsMuted] = useState(false);
   const [isRepeat, setIsRepeat] = useState(false);
   const [isShuffle, setIsShuffle] = useState(false);
-  const [activePlaybackEngine, setActivePlaybackEngine] = useState("audio"); // 'spotify' | 'youtube' | 'audio'
+  const [activePlaybackEngine, setActivePlaybackEngine] = useState("audio"); // 'youtube' | 'audio'
+  const [playbackStatusMessage, setPlaybackStatusMessage] = useState("");
   const [copied, setCopied] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [savingToSpotify, setSavingToSpotify] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
   const [autoLoadingMore, setAutoLoadingMore] = useState(false);
 
@@ -634,49 +626,8 @@ export default function Player({
   const activeEngineRef = useRef(activePlaybackEngine);
   activeEngineRef.current = activePlaybackEngine;
   const handleNextTrackRef = useRef(null);
-
-  // Official Spotify Web Playback SDK Hook (for Spotify Premium users)
-  const spotifyPlayback = useSpotifyWebPlayback({
-    enabled: Boolean(spotifyStatus?.connected),
-    hasPremium: Boolean(spotifyStatus?.hasPremium),
-    initialVolume: volume,
-    onTrackEnded: () => {
-      if (handleNextTrackRef.current) handleNextTrackRef.current();
-    }
-  });
-  const spotifyStateRef = useRef(spotifyPlayback.sdkPlaybackState);
-  spotifyStateRef.current = spotifyPlayback.sdkPlaybackState;
-
-  // Spotify Connect Playback Devices (for Premium accounts)
-  const [spotifyDevices, setSpotifyDevices] = useState([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState("");
-
-  const fetchSpotifyDevices = async () => {
-    if (!spotifyStatus?.connected || !spotifyStatus?.hasPremium) return;
-    try {
-      const res = await fetch("/api/spotify/devices", { credentials: "include" });
-      if (res.ok) {
-        const data = await res.json();
-        setSpotifyDevices(data.devices || []);
-      }
-    } catch (e) {}
-  };
-
-  const handleTransferSpotifyDevice = async (deviceId) => {
-    if (!deviceId) return;
-    setSelectedDeviceId(deviceId);
-    try {
-      const res = await fetch("/api/spotify/transfer", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ deviceId, play: true })
-      });
-      if (res.ok) {
-        showToast("Transferred Spotify playback to selected device.");
-      }
-    } catch (e) {}
-  };
+  const playHtml5AudioRef = useRef(null);
+  const showToastRef = useRef(null);
 
   // Screen Wake Lock API Request / Release
   const requestWakeLock = async () => {
@@ -763,17 +714,15 @@ export default function Player({
   const initYtPlayer = () => {
     if (window.YT && window.YT.Player && !ytPlayerRef.current) {
       try {
-        ytPlayerRef.current = new window.YT.Player('full-song-audio-engine', {
-          height: '1',
-          width: '1',
+        ytPlayerRef.current = new window.YT.Player('official-youtube-player', {
+          height: '200',
+          width: '100%',
           playerVars: {
             autoplay: 0,
-            controls: 0,
-            disablekb: 1,
-            fs: 0,
-            modestbranding: 1,
+            controls: 1,
             playsinline: 1,
             rel: 0,
+            origin: typeof window !== 'undefined' ? window.location.origin : undefined
           },
           events: {
             onReady: (e) => {
@@ -783,6 +732,7 @@ export default function Player({
               if (activeEngineRef.current !== 'youtube') return;
               if (event.data === window.YT.PlayerState.PLAYING) {
                 setIsPlaying(true);
+                setPlaybackStatusMessage("");
                 const fullDuration = ytPlayerRef.current?.getDuration();
                 if (fullDuration && fullDuration > 15) {
                   setDuration(fullDuration);
@@ -795,10 +745,15 @@ export default function Player({
             },
             onError: () => {
               const fallbackTrack = currentTrackRef.current;
-              if (audioRef.current && fallbackTrack?.previewUrl) {
-                setActivePlaybackEngine('audio');
-                audioRef.current.src = fallbackTrack.previewUrl;
-                audioRef.current.play().catch(() => {});
+              setPlaybackStatusMessage("YouTube video could not be embedded. Trying iTunes preview audio...");
+              if (fallbackTrack && playHtml5AudioRef.current) {
+                playHtml5AudioRef.current(fallbackTrack);
+              } else {
+                setIsPlaying(false);
+                backgroundAudioKeepAlive.stop();
+                if (showToastRef.current) {
+                  showToastRef.current("YouTube playback failed and no audio preview is available.");
+                }
               }
             }
           }
@@ -807,28 +762,12 @@ export default function Player({
     }
   };
 
-  // High-precision 80ms time sync across Spotify SDK, YouTube Engine, and HTML5 Audio
+  // High-precision 80ms time sync across YouTube Engine and HTML5 Audio
   useEffect(() => {
     syncIntervalRef.current = setInterval(() => {
       if (isDraggingScrubberRef.current) return;
 
-      // 1. Spotify Web Playback SDK Engine
-      if (activeEngineRef.current === 'spotify') {
-        const st = spotifyStateRef.current;
-        if (st) {
-          if (st.durationMs > 5000) {
-            setDuration(st.durationMs / 1000);
-          }
-          if (!st.paused && st.timestamp > 0) {
-            const elapsedSec = (st.positionMs + (performance.now() - st.timestamp)) / 1000;
-            const maxDur = st.durationMs > 0 ? st.durationMs / 1000 : 600;
-            setCurrentTime(Math.min(maxDur, Math.max(0, elapsedSec)));
-          }
-        }
-        return;
-      }
-
-      // 2. YouTube Audio Engine
+      // 1. YouTube Audio Engine
       if (activeEngineRef.current === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.getPlayerState === 'function') {
         try {
           const state = ytPlayerRef.current.getPlayerState();
@@ -844,7 +783,7 @@ export default function Player({
         return;
       }
 
-      // 3. HTML5 Audio Engine
+      // 2. HTML5 Audio Engine
       if (activeEngineRef.current === 'audio' && audioRef.current && !audioRef.current.paused) {
         if (typeof audioRef.current.currentTime === 'number' && !isNaN(audioRef.current.currentTime)) {
           setCurrentTime(audioRef.current.currentTime);
@@ -859,16 +798,6 @@ export default function Player({
       if (syncIntervalRef.current) clearInterval(syncIntervalRef.current);
     };
   }, []);
-
-  // Sync play/pause indicator directly with Spotify SDK state transitions
-  useEffect(() => {
-    if (activePlaybackEngine === "spotify") {
-      setIsPlaying(!spotifyPlayback.sdkPlaybackState.paused);
-      if (spotifyPlayback.sdkPlaybackState.paused && spotifyPlayback.sdkPlaybackState.positionMs >= 0) {
-        setCurrentTime(spotifyPlayback.sdkPlaybackState.positionMs / 1000);
-      }
-    }
-  }, [activePlaybackEngine, spotifyPlayback.sdkPlaybackState.paused, spotifyPlayback.sdkPlaybackState.positionMs]);
 
   // Global Keyboard Shortcuts (Space, J, L, N, P, M, F, Esc)
   useEffect(() => {
@@ -1004,14 +933,6 @@ export default function Player({
         updated = prev.filter(t => t.title.toLowerCase() !== track.title.toLowerCase());
       } else {
         updated = [...prev, track];
-        if (spotifyStatus?.connected && track.id && track.isSpotify) {
-          fetch("/api/spotify/saved-tracks", {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({ trackIds: [track.id] })
-          }).catch(() => {});
-        }
       }
       try {
         localStorage.setItem("aurabeat_liked_songs", JSON.stringify(updated));
@@ -1122,9 +1043,6 @@ export default function Player({
   const handleSeekToTime = (time) => {
     const clamped = Math.max(0, Math.min(duration || 300, time));
     setCurrentTime(clamped);
-    if (activePlaybackEngine === 'spotify' && spotifyPlayback.isReady) {
-      spotifyPlayback.seek(clamped * 1000);
-    }
     if (ytPlayerRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
       try { ytPlayerRef.current.seekTo(clamped, true); } catch (e) {}
     }
@@ -1143,7 +1061,6 @@ export default function Player({
         setSleepTimerSecondsLeft(prev => {
           if (prev <= 1) {
             clearInterval(sleepTimerRef.current);
-            if (spotifyPlayback.isReady) spotifyPlayback.pause();
             if (audioRef.current) audioRef.current.pause();
             if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
               try { ytPlayerRef.current.pauseVideo(); } catch (e) {}
@@ -1166,16 +1083,20 @@ export default function Player({
     };
   }, [sleepTimerMinutes]);
 
-  // Unified Full-Track Play Function (Spotify Web Playback SDK -> YouTube Audio Engine -> HTML5 Audio)
+  // Unified Independent Playback Function (Official YouTube IFrame Embed -> iTunes Preview Fallback)
   const playTrack = async (track) => {
     if (!track) return;
     if (track.unavailable || track.isLocal) {
-      showToast(`"${track.title}" is local or unavailable for streaming on Spotify.`);
+      setIsPlaying(false);
+      backgroundAudioKeepAlive.stop();
+      setPlaybackStatusMessage(`"${track.title}" is local or unavailable for streaming.`);
+      showToast(`"${track.title}" is local or unavailable for streaming.`);
       return;
     }
 
     setCurrentTrack(track);
     setCurrentTime(0);
+    setPlaybackStatusMessage("");
     setDuration(parseDurationToSeconds(track.duration, track.durationSeconds, track.durationMs));
 
     // Automatically show synchronized lyrics when a song starts playing
@@ -1187,65 +1108,31 @@ export default function Player({
     // Stop all engines cleanly before starting the new track
     if (audioRef.current) {
       audioRef.current.pause();
-      audioRef.current.src = "";
+      audioRef.current.removeAttribute("src");
+      audioRef.current.load();
     }
     if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
       try { ytPlayerRef.current.pauseVideo(); } catch (e) {}
-    }
-    if (spotifyPlayback.isReady && activePlaybackEngine === 'spotify') {
-      await spotifyPlayback.pause();
     }
 
     if (isAiDjActive) {
       speakDjIntro(track);
     }
 
-    // Attempt 1: Spotify Web Playback SDK (for Spotify Premium connected accounts)
-    if (spotifyStatus?.connected && spotifyStatus?.hasPremium && spotifyPlayback.isReady) {
-      let uri = track.spotifyUri || track.uri;
-      if (!uri || !uri.startsWith('spotify:track:')) {
-        try {
-          const resolveRes = await fetch('/api/spotify/resolve-tracks', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ tracks: [{ title: track.title, artist: track.artist }] })
-          });
-          if (resolveRes.ok) {
-            const resolveData = await resolveRes.json();
-            const matched = resolveData.resolved?.[0];
-            if (matched?.spotifyUri) {
-              uri = matched.spotifyUri;
-              setCurrentTrack(prev => (prev && prev.title === track.title ? { ...prev, spotifyUri: uri, spotifyUrl: matched.spotifyUrl || prev.spotifyUrl } : prev));
-            }
-          }
-        } catch (e) {}
-      }
-
-      if (uri && uri.startsWith('spotify:track:')) {
-        const started = await spotifyPlayback.playUris([uri], 0);
-        if (started) {
-          setActivePlaybackEngine('spotify');
-          setIsPlaying(true);
-          backgroundAudioKeepAlive.start();
-          return;
-        }
-      }
-    }
-
     // Auto-resolve 600x600 HD album artwork DP if missing
     fetch(`/api/track-audio?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`)
       .then(res => res.json())
       .then(data => {
-        if (data.artwork && (!track.artworkUrl || track.artworkUrl.includes('unsplash') || track.artworkUrl.includes('placeholder'))) {
-          setCurrentTrack(prev => (prev && prev.title.toLowerCase() === track.title.toLowerCase()) ? { ...prev, artworkUrl: data.artwork } : prev);
-          setTracks(prev => prev.map(t => (t.title.toLowerCase() === track.title.toLowerCase()) ? { ...t, artworkUrl: data.artwork } : t));
+        if (data.artworkUrl && (!track.artworkUrl || track.artworkUrl.includes('unsplash') || track.artworkUrl.includes('placeholder'))) {
+          setCurrentTrack(prev => (prev && prev.title.toLowerCase() === track.title.toLowerCase()) ? { ...prev, artworkUrl: data.artworkUrl } : prev);
+          setTracks(prev => prev.map(t => (t.title.toLowerCase() === track.title.toLowerCase()) ? { ...t, artworkUrl: data.artworkUrl } : t));
         }
       })
       .catch(() => {});
 
-    // Attempt 2: Full-Length Audio Engine (YouTube Audio)
+    // Attempt 1: Official YouTube Data API v3 Embed Lookup
     let videoId = track.youtubeVideoId || (track.candidateVideoIds && track.candidateVideoIds[0]);
+    let ytUnavailableMsg = "";
     if (!videoId) {
       try {
         const res = await fetch(`/api/candidate-videos?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`);
@@ -1255,9 +1142,13 @@ export default function Player({
             videoId = data.videoId;
             setTracks(prev => prev.map(t => (t.title.toLowerCase() === track.title.toLowerCase()) ? { ...t, youtubeVideoId: data.videoId, candidateVideoIds: data.videoIds } : t));
             setCurrentTrack(prev => (prev && prev.title.toLowerCase() === track.title.toLowerCase()) ? { ...prev, youtubeVideoId: data.videoId, candidateVideoIds: data.videoIds } : prev);
+          } else if (data.message) {
+            ytUnavailableMsg = data.message;
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        ytUnavailableMsg = "YouTube lookup could not be reached. Trying iTunes preview audio...";
+      }
     }
 
     if (videoId && ytPlayerRef.current && typeof ytPlayerRef.current.loadVideoById === 'function') {
@@ -1269,20 +1160,29 @@ export default function Player({
           ytPlayerRef.current.setPlaybackRate(playbackSpeed);
         }
         setIsPlaying(true);
+        backgroundAudioKeepAlive.start();
+        if (!wakeLockSentinelRef.current && 'wakeLock' in navigator) {
+          requestWakeLock();
+        }
+        return;
       } catch (e) {
-        playHtml5Audio(track);
+        ytUnavailableMsg = "YouTube player failed to load this video. Trying iTunes preview audio...";
       }
-    } else {
-      playHtml5Audio(track);
     }
 
-    backgroundAudioKeepAlive.start();
-    if (!wakeLockSentinelRef.current && 'wakeLock' in navigator) {
-      requestWakeLock();
+    if (ytUnavailableMsg) {
+      setPlaybackStatusMessage(ytUnavailableMsg);
     }
+    await playHtml5Audio(track, ytUnavailableMsg);
   };
 
-  const playHtml5Audio = async (track) => {
+  const playHtml5Audio = async (track, fallbackReason = "") => {
+    if (!track) {
+      setIsPlaying(false);
+      backgroundAudioKeepAlive.stop();
+      return;
+    }
+
     setActivePlaybackEngine('audio');
     let audioUrl = track.previewUrl;
     if (!audioUrl) {
@@ -1300,18 +1200,37 @@ export default function Player({
       audioRef.current.currentTime = 0;
       audioRef.current.volume = isMuted ? 0 : volume;
       audioRef.current.playbackRate = playbackSpeed;
-      audioRef.current.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
+      try {
+        await audioRef.current.play();
+        setIsPlaying(true);
+        setPlaybackStatusMessage(fallbackReason || "Playing 30s iTunes preview audio.");
+        backgroundAudioKeepAlive.start();
+        if (!wakeLockSentinelRef.current && 'wakeLock' in navigator) {
+          requestWakeLock();
+        }
+      } catch (err) {
+        setIsPlaying(false);
+        setCurrentTime(0);
+        backgroundAudioKeepAlive.stop();
+        const msg = `Could not play audio preview for "${track.title}". Press Play to retry or open an external link.`;
+        setPlaybackStatusMessage(msg);
+        showToast(msg);
+      }
     } else {
       setIsPlaying(false);
-      showToast(`Audio stream unavailable for "${track.title}". Try opening directly in Spotify.`);
+      setCurrentTime(0);
+      backgroundAudioKeepAlive.stop();
+      const msg = fallbackReason
+        ? `${fallbackReason} No iTunes audio preview was found for "${track.title}".`
+        : `No playable audio preview is available for "${track.title}".`;
+      setPlaybackStatusMessage(msg);
+      showToast(msg);
     }
   };
+  playHtml5AudioRef.current = playHtml5Audio;
 
   const togglePlay = async () => {
     if (isPlaying) {
-      if (activePlaybackEngine === 'spotify' && spotifyPlayback.isReady) {
-        await spotifyPlayback.pause();
-      }
       if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
         try { ytPlayerRef.current.pauseVideo(); } catch (e) {}
       }
@@ -1322,10 +1241,7 @@ export default function Player({
       backgroundAudioKeepAlive.start();
       if (autoShowLyrics) setShowLyrics(true);
 
-      if (activePlaybackEngine === 'spotify' && spotifyPlayback.isReady && spotifyPlayback.sdkPlaybackState.trackUri) {
-        await spotifyPlayback.resume();
-        setIsPlaying(true);
-      } else if (activePlaybackEngine === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
+      if (activePlaybackEngine === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
         try {
           ytPlayerRef.current.playVideo();
           setIsPlaying(true);
@@ -1344,6 +1260,7 @@ export default function Player({
     setToastMsg(msg);
     setTimeout(() => setToastMsg(""), 3200);
   };
+  showToastRef.current = showToast;
 
   const handleGainChange = (bandIndex, val) => {
     setEqGains(prev => {
@@ -1524,9 +1441,6 @@ export default function Player({
   const handleVolumeChange = (e) => {
     const val = parseFloat(e.target.value);
     setVolume(val);
-    if (spotifyPlayback.isReady) {
-      spotifyPlayback.setVolume(val);
-    }
     if (ytPlayerRef.current && typeof ytPlayerRef.current.setVolume === 'function') {
       try { ytPlayerRef.current.setVolume(val * 100); } catch (e) {}
     }
@@ -1539,14 +1453,12 @@ export default function Player({
   const toggleMute = () => {
     if (isMuted) {
       const targetVol = volume || 0.85;
-      if (spotifyPlayback.isReady) spotifyPlayback.setVolume(targetVol);
       if (ytPlayerRef.current && typeof ytPlayerRef.current.unMute === 'function') {
         try { ytPlayerRef.current.unMute(); ytPlayerRef.current.setVolume(targetVol * 100); } catch (e) {}
       }
       if (audioRef.current) audioRef.current.volume = targetVol;
       setIsMuted(false);
     } else {
-      if (spotifyPlayback.isReady) spotifyPlayback.setVolume(0);
       if (ytPlayerRef.current && typeof ytPlayerRef.current.mute === 'function') {
         try { ytPlayerRef.current.mute(); } catch (e) {}
       }
@@ -1633,21 +1545,67 @@ export default function Player({
 
   return (
     <div className="w-full min-w-0 overflow-x-hidden space-y-6 pb-28 md:pb-24 font-sans text-white select-none">
-      {/* Invisible Full Song Audio Engine (Zero Video UI, Pure Audio) */}
-      <div 
-        style={{ 
-          position: 'fixed', 
-          bottom: 0, 
-          right: 0, 
-          width: '1px', 
-          height: '1px', 
-          opacity: 0.001, 
-          pointerEvents: 'none', 
-          zIndex: -9999 
-        }}
+      {/* Official Visible YouTube Embedded Player (>= 200x200px, unobstructed, controls & branding preserved) */}
+      <section
+        aria-label="Official YouTube Embedded Player"
+        className="p-3 sm:p-4 rounded-2xl bg-[#0d1424] border border-cyan-500/20 flex flex-col sm:flex-row items-center sm:items-stretch gap-3 sm:gap-4"
       >
-        <div id="full-song-audio-engine" />
-      </div>
+        <div
+          id="official-youtube-player-wrap"
+          className="w-full min-w-[200px] min-h-[200px] sm:w-[356px] h-[200px] rounded-xl overflow-hidden bg-black flex-shrink-0 border border-white/10"
+        >
+          <div id="official-youtube-player" className="w-full h-full min-w-[200px] min-h-[200px]" />
+        </div>
+        <div className="flex-1 min-w-0 w-full flex flex-col justify-between gap-2 text-left">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-cyan-300">
+                <YouTubeIcon className="w-4 h-4 text-rose-500" />
+                <span>Official YouTube Player</span>
+              </span>
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-slate-200 font-bold">
+                {activePlaybackEngine === "youtube" ? "Active: YouTube Embed" : "Active: iTunes Audio Preview"}
+              </span>
+            </div>
+            <p className="text-sm font-bold text-white truncate">
+              {activeTrack?.title || "Select a track to play"}
+            </p>
+            <p className="text-xs text-slate-400 truncate">
+              {activeTrack?.artist || "AuraBeat Player"}
+            </p>
+            {playbackStatusMessage && (
+              <div className="mt-2 p-2 rounded-lg bg-amber-950/50 border border-amber-500/30 text-[11px] text-amber-100 flex items-start gap-2">
+                <AlertCircle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
+                <span>{playbackStatusMessage}</span>
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {activeTrack?.youtubeUrl && (
+              <a
+                href={activeTrack.youtubeUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white inline-flex items-center gap-1.5 transition-all"
+              >
+                <ExternalLink className="w-3 h-3 text-rose-400" />
+                <span>Open on YouTube</span>
+              </a>
+            )}
+            {activeTrack?.appleMusicUrl && (
+              <a
+                href={activeTrack.appleMusicUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white inline-flex items-center gap-1.5 transition-all"
+              >
+                <ExternalLink className="w-3 h-3 text-cyan-300" />
+                <span>Apple Music</span>
+              </a>
+            )}
+          </div>
+        </div>
+      </section>
 
       <audio
         ref={audioRef}
@@ -1664,147 +1622,55 @@ export default function Player({
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}
         onEnded={handleNextTrack}
+        onError={() => {
+          if (!audioRef.current?.getAttribute('src')) return;
+          const failedTrack = currentTrackRef.current;
+          setIsPlaying(false);
+          setCurrentTime(0);
+          backgroundAudioKeepAlive.stop();
+          const msg = `Audio preview could not be loaded for "${failedTrack?.title || "this track"}".`;
+          setPlaybackStatusMessage(msg);
+          if (showToastRef.current) showToastRef.current(msg);
+        }}
       />
 
-      {/* Upper Spotify Playlist Content (Visible when activeTab === "home") */}
+      {/* Upper Playlist Content (Visible when activeTab === "home") */}
       <div className={activeTab === "home" ? "space-y-6" : "hidden"}>
-        {/* Connected Spotify User Playlists Shelf OR Prompt */}
-        {spotifyStatus?.connected ? (
-          <div className="p-4 rounded-2xl bg-gradient-to-br from-[#091526] via-[#0d1424] to-[#101828] border border-cyan-500/25 shadow-[0_0_30px_rgba(6,182,212,0.1)] space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-full bg-[#1ed760] text-black flex items-center justify-center shadow">
-                  <SpotifyIcon className="w-4 h-4 fill-black" />
-                </div>
-                <div>
-                  <h3 className="text-sm sm:text-base font-extrabold text-white flex flex-wrap items-center gap-2">
-                    <span>Your Spotify Playlists ({spotifyStatus.profile?.displayName || "Connected"})</span>
-                    <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                      spotifyPlayback.isReady
-                        ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/35"
-                        : "bg-white/10 text-slate-300"
-                    }`}>
-                      {spotifyPlayback.isReady ? "Spotify SDK Ready" : spotifyStatus.hasPremium ? "Connecting SDK..." : "Spotify Free • Audio Engine"}
-                    </span>
-                  </h3>
-                </div>
-              </div>
-              <div className="flex items-center gap-2 flex-wrap">
-                {spotifyStatus?.hasPremium && (
-                  <div className="flex items-center gap-1.5">
-                    <select
-                      value={selectedDeviceId || spotifyPlayback.deviceId || ""}
-                      onClick={fetchSpotifyDevices}
-                      onChange={(e) => handleTransferSpotifyDevice(e.target.value)}
-                      className="px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-semibold text-cyan-200 focus:outline-none max-w-[160px]"
-                      title="Select Spotify Connect Playback Device"
-                    >
-                      <option value={spotifyPlayback.deviceId || ""}>
-                        {spotifyPlayback.isReady ? "AuraBeat Web Player" : "Select Device..."}
-                      </option>
-                      {spotifyDevices.map((d) => (
-                        <option key={d.id} value={d.id} className="bg-[#0b101d] text-white">
-                          {d.name} ({d.type})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-                {onRefreshSpotifyPlaylists && (
-                  <button
-                    type="button"
-                    disabled={syncingSpotify}
-                    onClick={onRefreshSpotifyPlaylists}
-                    className="px-3 py-1 rounded-full bg-white/10 hover:bg-cyan-500/20 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition-all disabled:opacity-50"
-                  >
-                    <RotateCw className={`w-3.5 h-3.5 ${syncingSpotify ? "animate-spin" : ""}`} />
-                    <span>{syncingSpotify ? "Syncing..." : "Sync Playlists"}</span>
-                  </button>
-                )}
-                {onOpenSpotifyModal && (
-                  <button
-                    type="button"
-                    onClick={onOpenSpotifyModal}
-                    className="px-3 py-1 rounded-full bg-white/5 hover:bg-white/15 text-slate-300 text-xs font-bold transition-all"
-                  >
-                    Account
-                  </button>
-                )}
-              </div>
+        {/* Honest Partial Import Notice if public Spotify playlist returned metadata without tracks */}
+        {playlist?.partial && playlist?.notice && (
+          <div className="p-3.5 rounded-2xl bg-amber-950/50 border border-amber-500/30 text-amber-100 text-xs flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-bold">Limited Public Playlist Metadata</p>
+              <p className="text-amber-200/90 leading-relaxed">{playlist.notice}</p>
             </div>
-
-            {spotifySyncError && (
-              <div className="p-3 rounded-xl bg-red-950/60 border border-red-800/70 text-xs text-red-200 flex items-center justify-between gap-3">
-                <span>{spotifySyncError}</span>
-                {onRefreshSpotifyPlaylists && (
-                  <button
-                    type="button"
-                    onClick={onRefreshSpotifyPlaylists}
-                    className="px-2.5 py-1 rounded-lg bg-red-900 hover:bg-red-800 text-white font-bold flex-shrink-0"
-                  >
-                    Retry
-                  </button>
-                )}
-              </div>
-            )}
-
-            {spotifyUserPlaylists.length > 0 ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-                {spotifyUserPlaylists.slice(0, 12).map((pl) => (
-                  <div
-                    key={pl.id}
-                    onClick={() => onSelectSpotifyPlaylist && onSelectSpotifyPlaylist(pl)}
-                    className="p-2.5 bg-white/5 hover:bg-cyan-500/15 border border-white/5 hover:border-cyan-400/40 rounded-xl cursor-pointer transition-all group flex flex-col"
-                    title={pl.description || pl.title}
-                  >
-                    <div className="relative w-full aspect-square rounded-lg overflow-hidden mb-2 bg-[#161e2e]">
-                      <img
-                        src={pl.artworkUrl || "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=300"}
-                        alt={pl.title}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                      />
-                      <div className="absolute right-2 bottom-2 w-8 h-8 rounded-full bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 flex items-center justify-center shadow-lg opacity-0 group-hover:opacity-100 transition-opacity">
-                        <Play className="w-4 h-4 fill-current ml-0.5" />
-                      </div>
-                    </div>
-                    <p className="text-xs font-bold text-white truncate group-hover:text-cyan-200">{pl.title}</p>
-                    <p className="text-[10px] text-slate-400 truncate">
-                      {pl.trackCount ?? pl.tracksCount ?? pl.tracks?.length ?? 0} songs{pl.description && pl.description !== "Spotify Personal Playlist" ? ` • ${pl.description}` : ""}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            ) : !spotifySyncError && (
-              <p className="text-xs text-slate-300 py-2">
-                {syncingSpotify
-                  ? "Fetching your personal Spotify playlists..."
-                  : "No playlists returned for this Spotify account yet. Click Sync Playlists to refresh."}
-              </p>
-            )}
           </div>
-        ) : onOpenSpotifyModal ? (
+        )}
+
+        {/* Independent Music Player + Public Playlist Import Prompt */}
+        {onOpenImportModal && (
           <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-[#0a192f] via-[#0c1324] to-[#08101c] border border-cyan-500/30 shadow-[0_0_30px_rgba(6,182,212,0.12)] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3.5">
-              <div className="w-11 h-11 rounded-2xl bg-[#1ed760] text-black flex items-center justify-center shadow-lg flex-shrink-0">
-                <SpotifyIcon className="w-6 h-6 fill-black" />
+              <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#1ed760] to-cyan-400 text-slate-950 flex items-center justify-center shadow-lg flex-shrink-0">
+                <SpotifyIcon className="w-6 h-6 fill-slate-950" />
               </div>
               <div>
-                <h3 className="text-sm sm:text-base font-extrabold text-white">Connect Your Real Spotify Account</h3>
+                <h3 className="text-sm sm:text-base font-extrabold text-white">No Spotify Premium Needed</h3>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Stream your personal Spotify playlists &amp; Liked Songs with real-time glowing synchronized lyrics.
+                  Play music independently with AI mood mixes &amp; synced lyrics — or paste any public Spotify playlist link.
                 </p>
               </div>
             </div>
             <button
               type="button"
-              onClick={onOpenSpotifyModal}
-              className="px-5 py-2.5 rounded-full bg-[#1ed760] hover:bg-[#1fdf64] text-black font-extrabold text-xs flex items-center gap-2 shadow-lg hover:scale-105 transition-all flex-shrink-0"
+              onClick={onOpenImportModal}
+              className="px-5 py-2.5 rounded-full bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 text-slate-950 font-extrabold text-xs flex items-center gap-2 shadow-lg hover:scale-105 transition-all flex-shrink-0"
             >
-              <SpotifyIcon className="w-4 h-4 fill-black" />
-              <span>Connect Spotify</span>
+              <SpotifyIcon className="w-4 h-4 fill-slate-950" />
+              <span>Import Public Playlist</span>
             </button>
           </div>
-        ) : null}
+        )}
 
         {/* Spotify Top Greeting & 6 Quick-Access Cards */}
       <div className="space-y-3">
@@ -1905,7 +1771,7 @@ export default function Player({
               {playlist?.isSpotify ? "SPOTIFY PLAYLIST" : detectedMood ? `AI DETECTED MOOD • ${detectedMood}` : "AI CURATED PLAYLIST"}
             </span>
             <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/30">
-              {activePlaybackEngine === "spotify" ? "Streaming via Spotify SDK" : "Live Synced Lyrics Ready"}
+              Live Synced Lyrics Ready
             </span>
           </div>
 
@@ -1941,7 +1807,7 @@ export default function Player({
         </div>
       </div>
 
-      {/* Action Bar: Play, Shuffle, Like, Save to Spotify, Lyrics Toggle, Tools */}
+      {/* Action Bar: Play, Shuffle, Like, Lyrics Toggle, Tools */}
       <div className="flex flex-wrap items-center justify-between gap-4 py-2 border-b border-white/10">
         <div className="flex flex-wrap items-center gap-3 sm:gap-5">
           {/* Play/Pause Button */}
@@ -2004,36 +1870,6 @@ export default function Player({
             <Mic2 className="w-4 h-4 text-cyan-300" />
             <span>Live Lyrics</span>
           </button>
-
-          {/* Honest Save Mix to Connected Spotify Account */}
-          {spotifyStatus?.connected && !playlist?.isSpotify && onSavePlaylistToSpotify && (
-            <button
-              type="button"
-              disabled={savingToSpotify}
-              onClick={async () => {
-                setSavingToSpotify(true);
-                try {
-                  const res = await onSavePlaylistToSpotify({
-                    name: vibeTitle,
-                    description: vibeDescription,
-                    tracks: displayedList
-                  });
-                  if (res?.success) {
-                    showToast(`Saved "${res.playlist?.title || vibeTitle}" to your Spotify account!`);
-                  } else {
-                    showToast(res?.error || "Could not save playlist to Spotify.");
-                  }
-                } finally {
-                  setSavingToSpotify(false);
-                }
-              }}
-              className="px-3.5 py-2 rounded-full bg-[#1ed760]/15 hover:bg-[#1ed760]/25 border border-[#1ed760]/40 text-[#1ed760] text-xs font-bold flex items-center gap-1.5 transition-all disabled:opacity-50"
-              title="Create this playlist in your Spotify account via Spotify API"
-            >
-              {savingToSpotify ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookmarkPlus className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{savingToSpotify ? "Saving..." : "Save to Spotify"}</span>
-            </button>
-          )}
 
           {/* Fresh Mix / Refresh */}
           <button

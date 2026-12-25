@@ -141,50 +141,13 @@ export default function App() {
   const [autoShowLyrics, setAutoShowLyrics] = useState(true);
   const [moodInputText, setMoodInputText] = useState("");
 
-  // Independent Spotify OAuth Connection & Playlists State (Stored securely on server)
-  const [spotifyStatus, setSpotifyStatus] = useState({ connected: false, profile: null, hasPremium: false });
-  const [spotifyUserPlaylists, setSpotifyUserPlaylists] = useState([]);
-  const [spotifySavedAlbums, setSpotifySavedAlbums] = useState([]);
+  // Public Spotify Playlist URL Importer State (No OAuth or Premium required)
   const [showSpotifyModal, setShowSpotifyModal] = useState(false);
   const [spotifyImportUrl, setSpotifyImportUrl] = useState("");
   const [importingSpotify, setImportingSpotify] = useState(false);
   const [spotifyImportError, setSpotifyImportError] = useState(null);
-  const [spotifySyncError, setSpotifySyncError] = useState(null);
-  const [syncingSpotify, setSyncingSpotify] = useState(false);
-  const [copiedRedirectUri, setCopiedRedirectUri] = useState(false);
 
-  const fetchSpotifyPlaylists = async (forceRefresh = false) => {
-    setSyncingSpotify(true);
-    setSpotifySyncError(null);
-    try {
-      const url = forceRefresh ? "/api/spotify/user-playlists?refresh=1" : "/api/spotify/user-playlists";
-      const [plRes, albRes] = await Promise.all([
-        fetch(url, { credentials: "include" }),
-        fetch("/api/spotify/saved-albums", { credentials: "include" }).catch(() => null)
-      ]);
-      const data = await plRes.json().catch(() => ({}));
-      if (!plRes.ok) {
-        if (plRes.status === 401 && data.code === "SPOTIFY_TOKEN_EXPIRED") {
-          setSpotifyStatus({ connected: false, profile: null, hasPremium: false });
-          setSpotifyUserPlaylists([]);
-          setSpotifySavedAlbums([]);
-        }
-        setSpotifySyncError(data.error || "Could not load Spotify playlists.");
-        return;
-      }
-      setSpotifyUserPlaylists(data.playlists || []);
-      if (albRes && albRes.ok) {
-        const albData = await albRes.json().catch(() => ({}));
-        setSpotifySavedAlbums(albData.albums || []);
-      }
-    } catch (err) {
-      setSpotifySyncError("Network error while syncing Spotify playlists.");
-    } finally {
-      setSyncingSpotify(false);
-    }
-  };
-
-  const refreshAuthAndSpotifySession = async () => {
+  const refreshAuthSession = async () => {
     try {
       const res = await fetch("/api/auth/me", { credentials: "include" });
       if (!res.ok) return;
@@ -205,29 +168,15 @@ export default function App() {
           setHistory(data.user.preferences.moodHistory);
         }
       }
-
-      const sp = data.spotify || { connected: false, profile: null, hasPremium: false };
-      setSpotifyStatus(sp);
-      if (sp.connected) {
-        await fetchSpotifyPlaylists(false);
-      } else {
-        setSpotifyUserPlaylists([]);
-        setSpotifySavedAlbums([]);
-      }
     } catch (err) {}
   };
 
-  // Load initial user session + handle OAuth redirect hashes/errors
+  // Load initial user session + handle Google OAuth redirect hashes/errors
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const spErr = params.get("spotify_error");
     const gErr = params.get("google_error");
     const gLinkToken = params.get("google_link_token");
     const gLinkEmail = params.get("google_link_email");
-    if (spErr) {
-      setSpotifySyncError(spErr);
-      setShowSpotifyModal(true);
-    }
     if (gErr) {
       setGoogleAuthError(gErr);
       setShowAccountModal(true);
@@ -238,31 +187,27 @@ export default function App() {
     }
 
     const hash = window.location.hash;
-    const justConnectedSpotify = hash.includes("spotify_connected=1");
     const justSignedInGoogle = hash.includes("google_signed_in=1");
 
-    if (spErr || gErr || gLinkToken || justConnectedSpotify || justSignedInGoogle) {
+    if (gErr || gLinkToken || justSignedInGoogle) {
       window.history.replaceState(null, "", window.location.pathname);
-    }
-    if (justConnectedSpotify) {
-      setActiveTab("library");
     }
     if (justSignedInGoogle) {
       setActiveTab("home");
     }
 
-    refreshAuthAndSpotifySession();
+    refreshAuthSession();
   }, []);
 
   const handleAuthSuccess = async () => {
-    await refreshAuthAndSpotifySession();
+    await refreshAuthSession();
     setShowAccountModal(false);
   };
 
   const handleLogout = async () => {
     await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
     setUser(null);
-    await refreshAuthAndSpotifySession();
+    await refreshAuthSession();
     setShowAccountModal(false);
   };
 
@@ -285,66 +230,6 @@ export default function App() {
     } catch (e) {}
   };
 
-  const handleSelectSpotifyPlaylistObj = async (spPlaylist) => {
-    if (!spPlaylist) return;
-    setSelectedSidebarId(spPlaylist.id);
-    setLoading(true);
-    setError(null);
-    setActiveTab("home");
-
-    try {
-      const endpoint = spPlaylist.isSavedTracks
-        ? "/api/spotify/saved-tracks"
-        : `/api/spotify/playlist/${spPlaylist.spotifyPlaylistId || spPlaylist.id.replace("spotify_", "")}`;
-      const res = await fetch(endpoint, { credentials: "include" });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || "Failed to load Spotify playlist songs.");
-      }
-      const data = await res.json();
-      if (data.playlist) {
-        setPlaylist({
-          mood: data.playlist.title,
-          vibeTitle: data.playlist.title,
-          vibeDescription: data.playlist.description || "Personal Spotify Playlist",
-          emoji: data.playlist.emoji || "🟢",
-          genre: "Official Spotify Hits",
-          energy: `${data.playlist.tracks?.length || 0} Real Tracks`,
-          colorTheme: ["#06b6d4", "#1ed760"],
-          artworkUrl: data.playlist.artworkUrl || spPlaylist.artworkUrl,
-          owner: data.playlist.owner || spPlaylist.owner,
-          spotifyUrl: data.playlist.spotifyUrl || spPlaylist.spotifyUrl,
-          tracks: data.playlist.tracks || [],
-          isSpotify: true,
-          id: data.playlist.id
-        });
-      }
-    } catch (err) {
-      setError(err.message || "Could not load Spotify playlist.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleSavePlaylistToSpotify = async ({ name, description, tracks }) => {
-    try {
-      const res = await fetch("/api/spotify/playlists/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ name, description, tracks })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
-        return { success: false, error: data.error || "Spotify rejected playlist save." };
-      }
-      await fetchSpotifyPlaylists();
-      return data;
-    } catch (err) {
-      return { success: false, error: "Network error saving playlist to Spotify." };
-    }
-  };
-
   const handleImportSpotifyPlaylist = async (e, overrideUrl) => {
     e?.preventDefault();
     const targetUrl = (overrideUrl || spotifyImportUrl).trim();
@@ -357,39 +242,29 @@ export default function App() {
       const res = await fetch("/api/spotify/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        credentials: "include",
         body: JSON.stringify({ url: targetUrl })
       });
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || "Failed to import Spotify playlist.");
+        throw new Error(errData.error || "Failed to import public Spotify playlist.");
       }
 
       const data = await res.json();
       if (data.playlist) {
-        const updated = [data.playlist, ...userPlaylists.filter(p => p.id !== data.playlist.id)];
-        saveUserPlaylists(updated);
+        if (Array.isArray(data.playlist.tracks) && data.playlist.tracks.length > 0) {
+          const updated = [data.playlist, ...userPlaylists.filter(p => p.id !== data.playlist.id)];
+          saveUserPlaylists(updated);
+        }
         setSpotifyImportUrl("");
         setShowSpotifyModal(false);
         handleSelectCustomPlaylist(data.playlist);
       }
     } catch (err) {
-      setSpotifyImportError(err.message || "Could not import playlist. Check the URL and try again.");
+      setSpotifyImportError(err.message || "Could not import playlist. Ensure the playlist link is public and valid.");
     } finally {
       setImportingSpotify(false);
     }
-  };
-
-  const handleDisconnectSpotify = async () => {
-    try {
-      await fetch("/api/spotify/disconnect", { method: "POST", credentials: "include" });
-    } catch (e) {}
-    setSpotifyStatus({ connected: false, profile: null, hasPremium: false });
-    setSpotifyUserPlaylists([]);
-    setSpotifySavedAlbums([]);
-    setSpotifySyncError(null);
-    setShowSpotifyModal(false);
   };
 
   // Universal Live Search + Spotify Catalog Search State
@@ -515,22 +390,24 @@ export default function App() {
   };
 
   const handleSelectCustomPlaylist = (customPl) => {
-    if (customPl.isSpotify || customPl.spotifyPlaylistId) {
-      return handleSelectSpotifyPlaylistObj(customPl);
-    }
     setSelectedSidebarId(customPl.id);
     setActiveTab("home");
     setPlaylist({
+      id: customPl.id,
       mood: customPl.title,
       vibeTitle: customPl.title,
       vibeDescription: customPl.description || "Your custom playlist",
       emoji: customPl.emoji || "🎵",
-      genre: "Custom Playlist",
+      genre: customPl.isSpotify ? "Imported Spotify Playlist" : "Custom Playlist",
       energy: `${customPl.tracks?.length || 0} songs`,
-      colorTheme: ["#06b6d4", "#121212"],
+      colorTheme: customPl.isSpotify ? ["#06b6d4", "#1ed760"] : ["#06b6d4", "#121212"],
       artworkUrl: customPl.artworkUrl,
+      owner: customPl.owner,
       spotifyUrl: customPl.spotifyUrl || `https://open.spotify.com/search/${encodeURIComponent(customPl.title)}`,
-      tracks: customPl.tracks || []
+      tracks: customPl.tracks || [],
+      isSpotify: Boolean(customPl.isSpotify),
+      partial: Boolean(customPl.partial),
+      notice: customPl.notice || null
     });
   };
 
@@ -541,18 +418,18 @@ export default function App() {
     setActiveTab("home");
 
     try {
-      const res = await fetch(`/api/spotify/playlist/${spotifyId}`, { credentials: "include" });
+      const res = await fetch(`/api/spotify/playlist/${spotifyId}`);
       if (!res.ok) {
-        throw new Error("Failed to load Spotify playlist");
+        throw new Error("Could not load public Spotify playlist metadata");
       }
       const data = await res.json();
       if (data.playlist) {
         setPlaylist({
           mood: data.playlist.title,
           vibeTitle: data.playlist.title,
-          vibeDescription: data.playlist.description || "Official Spotify Playlist",
+          vibeDescription: data.playlist.description || "Public Spotify Playlist",
           emoji: "🟢",
-          genre: "Official Spotify Hits",
+          genre: "Public Spotify Playlist",
           energy: `${data.playlist.tracks?.length || 0} Real Tracks`,
           colorTheme: ["#06b6d4", "#1ed760"],
           artworkUrl: data.playlist.artworkUrl,
@@ -560,6 +437,8 @@ export default function App() {
           spotifyUrl: data.playlist.spotifyUrl || `https://open.spotify.com/playlist/${spotifyId}`,
           tracks: data.playlist.tracks || [],
           isSpotify: true,
+          partial: Boolean(data.playlist.partial),
+          notice: data.playlist.notice || null,
           id: data.playlist.id
         });
       }
@@ -732,12 +611,11 @@ export default function App() {
         </div>
       )}
 
-      {/* AuraBeat Account Modal (Email/Password + Optional Google Sign-In, Independent of Spotify) */}
+      {/* AuraBeat Account Modal (Google Sign-In + Email/Phone, Independent of Spotify) */}
       <AccountModal
         isOpen={showAccountModal}
         onClose={() => setShowAccountModal(false)}
         user={user}
-        spotifyStatus={spotifyStatus}
         googleOAuthEnabled={googleOAuthEnabled}
         googleFullOAuthEnabled={googleFullOAuthEnabled}
         googleRedirectUri={googleRedirectUri}
@@ -750,87 +628,84 @@ export default function App() {
         onAuthSuccess={handleAuthSuccess}
         onLogout={handleLogout}
         onUpdatePreferences={handleUpdatePreferences}
-        onDisconnectSpotify={handleDisconnectSpotify}
-        onOpenSpotifyModal={() => {
-          setShowAccountModal(false);
-          setShowSpotifyModal(true);
-        }}
       />
 
-      {/* Connect Spotify Account & Import Playlist Modal */}
+      {/* Import Public Spotify Playlist Modal (No Spotify Login or Premium Required) */}
       {showSpotifyModal && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-200">
-          <div className="bg-[#181818] border border-[#282828] rounded-3xl p-5 sm:p-6 max-w-lg w-full max-h-[90vh] overflow-y-auto scrollbar-thin shadow-2xl space-y-4 relative">
-            <div className="flex items-center justify-between pb-3 border-b border-[#282828]">
+          <div className="bg-[#0d1424] border border-cyan-500/25 rounded-3xl p-5 sm:p-6 max-w-lg w-full max-h-[90vh] overflow-y-auto scrollbar-thin shadow-2xl space-y-4 relative">
+            <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-full bg-[#1ed760] text-black flex items-center justify-center shadow-lg shadow-[#1ed760]/20 flex-shrink-0">
-                  <SpotifyIcon className="w-4 h-4 fill-black" />
+                <div className="w-8 h-8 rounded-full bg-gradient-to-br from-cyan-400 to-[#1ed760] text-slate-950 flex items-center justify-center shadow-lg flex-shrink-0">
+                  <SpotifyIcon className="w-4 h-4 fill-slate-950" />
                 </div>
                 <div>
-                  <h3 className="text-base font-extrabold text-white">Spotify Account & Playlists</h3>
-                  <p className="text-[11px] text-[#b3b3b3]">Connect your account or import any Spotify playlist</p>
+                  <h3 className="text-base font-extrabold text-white">Import Public Spotify Playlist</h3>
+                  <p className="text-[11px] text-slate-400">No Spotify login or Premium subscription required</p>
                 </div>
               </div>
-              <button 
-                onClick={() => setShowSpotifyModal(false)} 
-                className="p-1.5 text-[#b3b3b3] hover:text-white bg-[#242424] hover:bg-[#2e2e2e] rounded-xl transition-all"
+              <button
+                onClick={() => setShowSpotifyModal(false)}
+                className="p-1.5 text-slate-400 hover:text-white bg-white/10 hover:bg-white/20 rounded-xl transition-all"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* SECTION 1: Direct Spotify Playlist URL Importer (Instant & Works 100% Without Any Dashboard Setup) */}
-            <div className="p-4 bg-[#242424] rounded-2xl border border-[#1ed760]/30 space-y-3">
+            <div className="p-4 bg-white/5 rounded-2xl border border-cyan-500/25 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-[#1ed760]" />
-                  <span>Instant Playlist Import (Zero Setup)</span>
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
+                  <span>Public Playlist Link Importer</span>
                 </span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#1ed760]/20 text-[#1ed760] font-bold border border-[#1ed760]/30">
-                  100% Free
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 font-bold border border-cyan-400/30">
+                  No Login Needed
                 </span>
               </div>
-              <p className="text-[11px] text-[#b3b3b3]">
-                Paste any Spotify playlist link below to import all songs, artwork, and lyrics instantly into AuraBeat:
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                Paste any public Spotify playlist URL. AuraBeat reads permitted public metadata (oEmbed &amp; public embed preview) without asking for your Spotify account. Private playlists or restricted tracks cannot be retrieved.
               </p>
 
               <form onSubmit={handleImportSpotifyPlaylist} className="space-y-3">
                 <input
                   type="text"
                   value={spotifyImportUrl}
-                  onChange={(e) => setSpotifyImportUrl(e.target.value)}
+                  onChange={(e) => {
+                    setSpotifyImportUrl(e.target.value);
+                    if (spotifyImportError) setSpotifyImportError(null);
+                  }}
                   placeholder="https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
-                  className="w-full px-3.5 py-2.5 bg-[#181818] border border-[#3e3e3e] focus:border-[#1ed760] rounded-xl text-xs text-white placeholder-[#757575] focus:outline-none transition-all"
+                  className="w-full px-3.5 py-2.5 bg-[#070b14] border border-white/15 focus:border-cyan-400 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none transition-all"
                 />
 
                 {spotifyImportError && (
-                  <p className="text-xs text-red-400 bg-red-950/50 p-2 rounded-lg border border-red-900/50">
-                    {spotifyImportError}
-                  </p>
+                  <div className="p-2.5 bg-red-950/60 border border-red-800/70 rounded-xl text-xs text-red-200 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
+                    <span>{spotifyImportError}</span>
+                  </div>
                 )}
 
                 <button
                   type="submit"
                   disabled={importingSpotify || !spotifyImportUrl.trim()}
-                  className="w-full py-2.5 px-4 bg-[#1ed760] hover:bg-[#1fdf64] disabled:opacity-50 text-black font-extrabold rounded-full text-xs flex items-center justify-center gap-2 shadow-md hover:scale-[1.01] active:scale-95 transition-all"
+                  className="w-full py-2.5 px-4 bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 disabled:opacity-50 text-slate-950 font-extrabold rounded-full text-xs flex items-center justify-center gap-2 shadow-md transition-all"
                 >
                   {importingSpotify ? (
                     <>
-                      <Loader2 className="w-4 h-4 animate-spin text-black" />
-                      <span>Importing Spotify Tracks & Artwork...</span>
+                      <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
+                      <span>Importing Public Playlist...</span>
                     </>
                   ) : (
                     <>
-                      <Plus className="w-4 h-4 text-black stroke-[3]" />
+                      <Plus className="w-4 h-4 text-slate-950 stroke-[3]" />
                       <span>Import Playlist to Library</span>
                     </>
                   )}
                 </button>
               </form>
 
-              {/* Quick 1-Click Popular Spotify Playlist Pills */}
-              <div className="pt-2 border-t border-white/5 space-y-1.5">
-                <span className="text-[10px] font-bold text-[#888] uppercase tracking-wider">Or try 1-click popular playlists:</span>
+              <div className="pt-2 border-t border-white/10 space-y-1.5">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Try 1-click public playlists:</span>
                 <div className="flex flex-wrap gap-1.5">
                   {[
                     { name: "🔥 Today's Top Hits", url: "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M" },
@@ -846,7 +721,7 @@ export default function App() {
                         setSpotifyImportUrl(preset.url);
                         handleImportSpotifyPlaylist(null, preset.url);
                       }}
-                      className="px-2.5 py-1 bg-[#181818] hover:bg-[#282828] border border-white/10 hover:border-[#1ed760]/50 rounded-full text-[11px] font-bold text-white transition-all disabled:opacity-50"
+                      className="px-2.5 py-1 bg-[#0b101d] hover:bg-cyan-500/15 border border-white/10 hover:border-cyan-400/50 rounded-full text-[11px] font-bold text-white transition-all disabled:opacity-50"
                     >
                       {preset.name}
                     </button>
@@ -855,131 +730,9 @@ export default function App() {
               </div>
             </div>
 
-            {/* SECTION 2: Official Spotify Account OAuth Connection */}
-            <div className="p-4 bg-[#161c2e] rounded-2xl border border-cyan-500/20 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-white uppercase tracking-wider">Official Spotify Account Login</span>
-                {spotifyStatus.connected ? (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 font-bold border border-cyan-400/30 flex items-center gap-1">
-                    <Check className="w-3 h-3" /> Connected
-                  </span>
-                ) : (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-[#b3b3b3] font-bold">
-                    OAuth 2.0
-                  </span>
-                )}
-              </div>
-
-              {spotifySyncError && (
-                <div className="p-2.5 bg-red-950/60 border border-red-800/70 rounded-xl text-xs text-red-300 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
-                  <span>{spotifySyncError}</span>
-                </div>
-              )}
-
-              {spotifyStatus.connected && spotifyStatus.profile ? (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-3">
-                    {spotifyStatus.profile.avatarUrl ? (
-                      <img src={spotifyStatus.profile.avatarUrl} alt={spotifyStatus.profile.displayName} className="w-12 h-12 rounded-full object-cover border border-cyan-400" />
-                    ) : (
-                      <div className="w-12 h-12 rounded-full bg-gradient-to-br from-cyan-400 to-blue-600 text-slate-950 font-extrabold text-base flex items-center justify-center">
-                        {spotifyStatus.profile.displayName?.[0]?.toUpperCase() || "S"}
-                      </div>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-bold text-white truncate">{spotifyStatus.profile.displayName || "Spotify User"}</p>
-                      <p className="text-xs text-[#b3b3b3] truncate">
-                        {spotifyStatus.profile.email || (spotifyStatus.profile.followers ? `${spotifyStatus.profile.followers} followers` : "Spotify Account")} •{" "}
-                        <span className={spotifyStatus.hasPremium ? "text-cyan-300 font-bold" : "text-amber-300 font-semibold"}>
-                          {(spotifyStatus.profile.product || "free").toUpperCase()}
-                        </span>
-                      </p>
-                    </div>
-                  </div>
-
-                  {!spotifyStatus.hasPremium && (
-                    <p className="text-[11px] text-amber-200/90 bg-amber-950/40 border border-amber-500/20 rounded-xl p-2.5">
-                      Spotify Free account connected: all your real Spotify playlists & saved tracks are loaded, and full playback streams smoothly through the AuraBeat Audio Engine with synced lyrics (Spotify Web Playback SDK requires Spotify Premium).
-                    </p>
-                  )}
-
-                  <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
-                    <button
-                      type="button"
-                      disabled={syncingSpotify}
-                      onClick={() => fetchSpotifyPlaylists(true)}
-                      className="px-3 py-1.5 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/30 text-cyan-200 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${syncingSpotify ? "animate-spin" : ""}`} />
-                      <span>{syncingSpotify ? "Refreshing..." : `Refresh Playlists (${spotifyUserPlaylists.length})`}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDisconnectSpotify}
-                      className="px-3 py-1.5 bg-red-950/60 hover:bg-red-900 border border-red-800 text-red-300 rounded-lg text-xs font-bold transition-all"
-                    >
-                      Disconnect Spotify
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <p className="text-xs text-[#b3b3b3] leading-relaxed">
-                    Securely authorize your Spotify account using official OAuth 2.0 (tokens are stored securely on the server with automatic refresh).
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const isLocal = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-                      window.location.href = isLocal
-                        ? `/api/spotify/login?redirect_uri=${encodeURIComponent(`${window.location.origin}/api/spotify/callback`)}`
-                        : "/api/spotify/login";
-                    }}
-                    className="w-full py-2.5 px-4 bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 text-slate-950 font-extrabold rounded-full text-xs flex items-center justify-center gap-2 shadow-lg hover:scale-[1.01] active:scale-95 transition-all"
-                  >
-                    <SpotifyIcon className="w-4 h-4 fill-slate-950" />
-                    <span>Connect Official Spotify Account</span>
-                  </button>
-
-                  {/* Callback URI setup helper */}
-                  <div className="p-3 bg-[#0f1422] rounded-xl border border-amber-500/30 text-left space-y-2">
-                    <div className="flex items-center gap-1.5 text-amber-400 font-bold text-xs">
-                      <AlertCircle className="w-4 h-4 flex-shrink-0" />
-                      <span>Spotify Developer Dashboard Checklist</span>
-                    </div>
-                    <p className="text-[11px] text-[#b3b3b3] leading-normal">
-                      1. Add this exact Callback URL in <b>Spotify Developer Dashboard &gt; App Settings &gt; Redirect URIs</b>:
-                    </p>
-                    <div className="flex items-center gap-1.5 bg-black p-2 rounded-lg border border-white/10">
-                      <code className="text-[11px] text-cyan-300 font-mono flex-1 truncate select-all">
-                        {typeof window !== "undefined" ? `${window.location.origin}/api/spotify/callback` : "http://127.0.0.1:4000/api/spotify/callback"}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const url = `${window.location.origin}/api/spotify/callback`;
-                          navigator.clipboard.writeText(url);
-                          setCopiedRedirectUri(true);
-                          setTimeout(() => setCopiedRedirectUri(false), 2000);
-                        }}
-                        className="px-2.5 py-1 bg-[#282828] hover:bg-[#333] text-white rounded-md text-[10px] font-bold flex items-center gap-1 flex-shrink-0"
-                      >
-                        {copiedRedirectUri ? <Check className="w-3 h-3 text-cyan-300" /> : <Copy className="w-3 h-3" />}
-                        <span>{copiedRedirectUri ? "Copied" : "Copy URI"}</span>
-                      </button>
-                    </div>
-                    <p className="text-[11px] text-[#9aa8c7] leading-normal">
-                      2. If your app is in <b>Development Mode</b>, add your Spotify email under <b>Settings &gt; User Management</b> so Spotify permits reading your playlists.
-                    </p>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="text-[11px] text-[#b3b3b3] text-center">
-              All imported songs stream 100% free with continuous background playback on lock-screen and minimized laptops.
-            </div>
+            <p className="text-[11px] text-slate-400 text-center">
+              AuraBeat plays supported audio independently with real-time synced lyrics, AI mood mixes, and full player controls—no Spotify Premium needed.
+            </p>
           </div>
         </div>
       )}
@@ -1108,10 +861,10 @@ export default function App() {
                 <button
                   onClick={() => setShowSpotifyModal(true)}
                   className="p-1.5 text-[#1ed760] hover:text-white hover:bg-[#282828] rounded-lg transition-all flex items-center gap-1 text-[11px] font-bold"
-                  title="Connect Spotify Account or Import Playlist"
+                  title="Import Public Spotify Playlist"
                 >
                   <SpotifyIcon className="w-3.5 h-3.5 fill-[#1ed760]" />
-                  <span>Spotify</span>
+                  <span>Import</span>
                 </button>
                 <button
                   onClick={() => setShowCreatePlaylistModal(true)}
@@ -1129,11 +882,6 @@ export default function App() {
               {/* Liked Songs Playlist Item */}
               <div
                 onClick={() => {
-                  const savedPl = spotifyUserPlaylists.find((p) => p.isSavedTracks);
-                  if (spotifyStatus.connected && savedPl) {
-                    handleSelectSpotifyPlaylistObj(savedPl);
-                    return;
-                  }
                   setSelectedSidebarId("liked");
                   setActiveTab("home");
                   setTimeout(() => {
@@ -1142,7 +890,7 @@ export default function App() {
                   }, 50);
                 }}
                 className={`flex items-center gap-3 p-2 rounded-xl cursor-pointer transition-all ${
-                  selectedSidebarId === "liked" || selectedSidebarId === "spotify_liked_tracks" ? "bg-[#1a243a]" : "hover:bg-[#1a243a]/60"
+                  selectedSidebarId === "liked" ? "bg-[#1a243a]" : "hover:bg-[#1a243a]/60"
                 }`}
               >
                 <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-blue-600 to-cyan-500 flex items-center justify-center text-white flex-shrink-0 shadow-md">
@@ -1150,40 +898,13 @@ export default function App() {
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-bold text-white truncate">
-                    {spotifyStatus.connected ? "Liked Songs & Saved" : "Liked Songs"}
+                    Liked Songs
                   </div>
                   <div className="text-[11px] text-[#b3b3b3] flex items-center gap-1 truncate">
                     <span className="text-cyan-300">📌 Pinned</span> • Auto-saved
                   </div>
                 </div>
               </div>
-
-              {/* Connected Personal Spotify Playlists */}
-              {spotifyStatus.connected && spotifyUserPlaylists.filter((p) => !p.isSavedTracks).map((pl) => (
-                <div
-                  key={pl.id}
-                  onClick={() => handleSelectSpotifyPlaylistObj(pl)}
-                  className={`flex items-center gap-3 p-2 rounded-xl cursor-pointer transition-all group ${
-                    selectedSidebarId === pl.id ? "bg-[#1a243a] border-l-4 border-cyan-400" : "hover:bg-[#1a243a]/60"
-                  }`}
-                >
-                  {pl.artworkUrl ? (
-                    <img src={pl.artworkUrl} alt={pl.title} className="w-10 h-10 rounded-lg object-cover flex-shrink-0 shadow-md bg-[#111829]" />
-                  ) : (
-                    <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-[#1ed760] to-cyan-600 flex items-center justify-center text-slate-950 font-bold flex-shrink-0 shadow-md">
-                      <SpotifyIcon className="w-5 h-5" />
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className={`text-xs font-bold truncate ${selectedSidebarId === pl.id ? "text-cyan-300" : "text-white group-hover:text-cyan-300"}`}>
-                      {pl.title}
-                    </div>
-                    <div className="text-[11px] text-[#b3b3b3] truncate">
-                      Spotify • {pl.trackCount || pl.tracks?.length || 0} songs
-                    </div>
-                  </div>
-                </div>
-              ))}
 
               {/* User Custom Created Playlists */}
               {userPlaylists.map((pl) => (
@@ -1410,35 +1131,15 @@ export default function App() {
                 </span>
               </button>
 
-              {/* Spotify Account Pill / Connect Button */}
-              {spotifyStatus.connected && spotifyStatus.profile ? (
-                <button
-                  onClick={() => setShowSpotifyModal(true)}
-                  className="flex items-center gap-1.5 px-2.5 py-1 bg-[#161e31] hover:bg-[#1e2942] border border-[#1ed760]/50 rounded-full transition-all group shadow-md"
-                  title={`Spotify Connected: ${spotifyStatus.profile.displayName || 'User'}`}
-                >
-                  {spotifyStatus.profile.avatarUrl ? (
-                    <img src={spotifyStatus.profile.avatarUrl} alt="" className="w-5 h-5 rounded-full object-cover" />
-                  ) : (
-                    <div className="w-5 h-5 rounded-full bg-[#1ed760] text-black font-bold text-[10px] flex items-center justify-center">
-                      {spotifyStatus.profile.displayName?.[0]?.toUpperCase() || "S"}
-                    </div>
-                  )}
-                  <span className="text-xs font-bold text-white truncate max-w-[80px] hidden sm:inline">
-                    {spotifyStatus.profile.displayName || "Spotify"}
-                  </span>
-                  <SpotifyIcon className="w-3.5 h-3.5 text-[#1ed760]" />
-                </button>
-              ) : (
-                <button
-                  onClick={() => setShowSpotifyModal(true)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 text-slate-950 font-bold text-xs transition-all shadow-md hover:scale-105"
-                  title="Connect Spotify Account or Import Playlists"
-                >
-                  <SpotifyIcon className="w-3.5 h-3.5 fill-slate-950" />
-                  <span className="hidden sm:inline">Connect Spotify</span>
-                </button>
-              )}
+              {/* Public Spotify Playlist Import Button */}
+              <button
+                onClick={() => setShowSpotifyModal(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 text-slate-950 font-bold text-xs transition-all shadow-md hover:scale-105"
+                title="Import Public Spotify Playlist URL"
+              >
+                <SpotifyIcon className="w-3.5 h-3.5 fill-slate-950" />
+                <span className="hidden sm:inline">Import Playlist</span>
+              </button>
             </div>
           </header>
 
@@ -1684,7 +1385,7 @@ export default function App() {
                       className="px-4 py-2 bg-[#161e31] hover:bg-[#1e2942] border border-cyan-400/40 text-cyan-300 rounded-full font-bold text-xs flex items-center gap-1.5 shadow-md hover:scale-105 transition-all"
                     >
                       <SpotifyIcon className="w-3.5 h-3.5 fill-[#1ed760]" />
-                      <span>{spotifyStatus.connected ? "Spotify Connected" : "Import / Connect Spotify"}</span>
+                      <span>Import Public Playlist</span>
                     </button>
                     <button
                       onClick={() => setShowCreatePlaylistModal(true)}
@@ -1696,93 +1397,10 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Connected Personal Spotify Account Playlists Section */}
-                {spotifyStatus.connected && (
-                  <div className="p-4 rounded-2xl bg-[#101829] border border-cyan-500/20 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <SpotifyIcon className="w-4 h-4 text-[#1ed760]" />
-                        <h3 className="text-sm font-extrabold text-white">
-                          Your Spotify Playlists ({spotifyUserPlaylists.length})
-                        </h3>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={syncingSpotify}
-                        onClick={() => fetchSpotifyPlaylists(true)}
-                        className="px-3 py-1 rounded-full bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/30 text-cyan-200 text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
-                      >
-                        <RefreshCw className={`w-3 h-3 ${syncingSpotify ? "animate-spin" : ""}`} />
-                        <span>{syncingSpotify ? "Syncing..." : "Refresh"}</span>
-                      </button>
-                    </div>
-
-                    {spotifyUserPlaylists.length > 0 ? (
-                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-                        {spotifyUserPlaylists.map((sp) => (
-                          <div
-                            key={sp.id}
-                            onClick={() => handleSelectSpotifyPlaylistObj(sp)}
-                            className="p-3 rounded-xl bg-[#161f33] hover:bg-[#1e2a45] border border-white/5 hover:border-cyan-400/40 cursor-pointer transition-all group"
-                          >
-                            {sp.artworkUrl ? (
-                              <img src={sp.artworkUrl} alt={sp.title} className="w-full aspect-square rounded-lg object-cover mb-2.5 shadow-md bg-[#0b101d]" />
-                            ) : (
-                              <div className="w-full aspect-square rounded-lg bg-gradient-to-br from-[#1ed760]/70 to-cyan-600 flex items-center justify-center mb-2.5 text-2xl">
-                                {sp.emoji || "🎧"}
-                              </div>
-                            )}
-                            <h4 className="text-xs font-bold text-white truncate group-hover:text-cyan-300">{sp.title}</h4>
-                            <p className="text-[11px] text-[#b3b3b3] truncate mt-0.5">
-                              {sp.owner || "Spotify"} • {sp.trackCount || sp.tracks?.length || 0} songs
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-[#b3b3b3]">
-                        {syncingSpotify ? "Loading your Spotify playlists..." : (spotifySyncError || "No accessible playlists found yet on this Spotify account.")}
-                      </p>
-                    )}
-
-                    {spotifySavedAlbums.length > 0 && (
-                      <div className="pt-3 border-t border-white/10 space-y-2.5">
-                        <h4 className="text-xs font-extrabold uppercase tracking-wider text-cyan-200">
-                          Saved Spotify Albums ({spotifySavedAlbums.length})
-                        </h4>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
-                          {spotifySavedAlbums.slice(0, 12).map((alb) => (
-                            <a
-                              key={alb.id}
-                              href={alb.spotifyUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="p-2.5 rounded-xl bg-[#161f33] hover:bg-[#1e2a45] border border-white/5 hover:border-cyan-400/40 transition-all group block"
-                            >
-                              {alb.artworkUrl ? (
-                                <img src={alb.artworkUrl} alt={alb.name} className="w-full aspect-square rounded-lg object-cover mb-2 bg-[#0b101d]" />
-                              ) : (
-                                <div className="w-full aspect-square rounded-lg bg-cyan-600/20 flex items-center justify-center mb-2 text-lg">💿</div>
-                              )}
-                              <p className="text-xs font-bold text-white truncate group-hover:text-cyan-300">{alb.name}</p>
-                              <p className="text-[10px] text-[#b3b3b3] truncate">{alb.artist} • Open ↗</p>
-                            </a>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
                   {/* Liked Songs Big Card */}
                   <div
                     onClick={() => {
-                      const savedPl = spotifyUserPlaylists.find((p) => p.isSavedTracks);
-                      if (spotifyStatus.connected && savedPl) {
-                        handleSelectSpotifyPlaylistObj(savedPl);
-                        return;
-                      }
                       setActiveTab("home");
                       setTimeout(() => {
                         const likedBtn = document.getElementById("spotify-liked-filter-btn");
@@ -1792,7 +1410,7 @@ export default function App() {
                     className="col-span-2 p-5 rounded-2xl bg-gradient-to-br from-blue-600 to-cyan-500 text-white flex flex-col justify-end cursor-pointer hover:scale-[1.01] transition-transform shadow-xl min-h-[140px]"
                   >
                     <Heart className="w-8 h-8 fill-white mb-2" />
-                    <h3 className="text-lg font-black">{spotifyStatus.connected ? "Spotify Liked & Saved" : "Liked Songs"}</h3>
+                    <h3 className="text-lg font-black">Liked Songs</h3>
                     <p className="text-xs text-white/85">Auto-saved favorite songs</p>
                   </div>
 
@@ -1922,14 +1540,7 @@ export default function App() {
               <Player 
                 playlist={playlist} 
                 userPlaylists={userPlaylists}
-                spotifyStatus={spotifyStatus}
-                spotifyUserPlaylists={spotifyUserPlaylists}
-                spotifySyncError={spotifySyncError}
-                syncingSpotify={syncingSpotify}
-                onRefreshSpotifyPlaylists={() => fetchSpotifyPlaylists(true)}
-                onSelectSpotifyPlaylist={handleSelectSpotifyPlaylistObj}
-                onOpenSpotifyModal={() => setShowSpotifyModal(true)}
-                onSavePlaylistToSpotify={handleSavePlaylistToSpotify}
+                onOpenImportModal={() => setShowSpotifyModal(true)}
                 autoShowLyrics={autoShowLyrics}
                 onRefreshPlaylist={handleMoodSubmit}
                 onSelectLanguage={handleLanguageSelect}

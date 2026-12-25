@@ -35,7 +35,6 @@ export default function AccountModal({
   isOpen,
   onClose,
   user,
-  spotifyStatus,
   googleOAuthEnabled,
   googleFullOAuthEnabled,
   googleRedirectUri,
@@ -44,9 +43,7 @@ export default function AccountModal({
   onClearGooglePending = null,
   onAuthSuccess,
   onLogout,
-  onUpdatePreferences,
-  onOpenSpotifyModal,
-  onDisconnectSpotify = null
+  onUpdatePreferences
 }) {
   const [mode, setMode] = useState("login"); // "login" | "signup"
   const [name, setName] = useState("");
@@ -144,7 +141,7 @@ export default function AccountModal({
                 {user ? "My Account & Preferences" : "Sign In or Create Account"}
               </h3>
               <p className="text-[11px] text-cyan-200/70">
-                Save preferences, mood history & Spotify session
+                Save preferences &amp; mood history
               </p>
             </div>
           </div>
@@ -192,96 +189,20 @@ export default function AccountModal({
               </button>
             </div>
 
-            {/* Separate Spotify Connection Card inside My Account */}
-            <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+            {/* Independent Playback Notice (No Spotify Premium Required) */}
+            <div className="p-4 rounded-2xl bg-cyan-950/30 border border-cyan-500/25 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-bold text-white flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-[#1ed760]" />
-                  <span>Spotify Account Link (Separate)</span>
+                  <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
+                  <span>Independent Music Player</span>
                 </p>
-                {spotifyStatus?.connected ? (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#1ed760]/15 text-[#1ed760] font-bold border border-[#1ed760]/30">
-                    Connected
-                  </span>
-                ) : (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-slate-300 font-bold">
-                    Not Linked
-                  </span>
-                )}
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 font-bold border border-cyan-400/30">
+                  No Premium Needed
+                </span>
               </div>
-
-              {spotifyStatus?.connected && spotifyStatus.profile ? (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2.5">
-                    {spotifyStatus.profile.avatarUrl ? (
-                      <img src={spotifyStatus.profile.avatarUrl} alt="" className="w-9 h-9 rounded-full object-cover border border-[#1ed760]" />
-                    ) : (
-                      <div className="w-9 h-9 rounded-full bg-[#1ed760] text-slate-950 font-extrabold text-xs flex items-center justify-center">
-                        {spotifyStatus.profile.displayName?.[0]?.toUpperCase() || "S"}
-                      </div>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-bold text-white truncate">
-                        {spotifyStatus.profile.displayName || "Spotify User"}
-                      </p>
-                      <p className="text-[11px] text-slate-400 truncate">
-                        ID: {spotifyStatus.spotifyAccountId || spotifyStatus.profile.id} • {spotifyStatus.hasPremium ? "Premium" : "Free"}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenSpotifyModal();
-                      }}
-                      className="px-3 py-1.5 rounded-full bg-[#1ed760] hover:bg-[#1fdf64] text-black font-extrabold text-xs transition-all"
-                    >
-                      Manage Spotify
-                    </button>
-                    {onDisconnectSpotify && (
-                      <button
-                        type="button"
-                        onClick={onDisconnectSpotify}
-                        className="px-3 py-1.5 rounded-full bg-red-950/60 hover:bg-red-900 border border-red-800 text-red-200 font-bold text-xs transition-all"
-                      >
-                        Disconnect Spotify
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Google Sign-In only logs you into AuraBeat. Connect your Spotify account separately to view playlists, saved tracks, and supported playback.
-                  </p>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const isLocal = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-                        window.location.href = isLocal
-                          ? `/api/spotify/login?redirect_uri=${encodeURIComponent(`${window.location.origin}/api/spotify/callback`)}`
-                          : "/api/spotify/login";
-                      }}
-                      className="px-4 py-2 rounded-full bg-[#1ed760] hover:bg-[#1fdf64] text-black font-extrabold text-xs transition-all"
-                    >
-                      Connect Your Spotify Account
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenSpotifyModal();
-                      }}
-                      className="px-3 py-2 rounded-full bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition-all"
-                    >
-                      Setup &amp; Import
-                    </button>
-                  </div>
-                </div>
-              )}
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                AuraBeat works independently of Spotify Premium. You can explore music, use AI mood recommendations and play supported tracks without connecting a Spotify account.
+              </p>
             </div>
 
             {/* Saved Preferences */}

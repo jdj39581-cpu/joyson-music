@@ -1364,85 +1364,135 @@ async function searchLiveMusicCatalog(query, country = 'IN', limit = 40) {
 }
 
 /**
- * Global YouTube Music Search Engine
- * Searches literally ANY song, remix, cover, live version, or audio track in the world
+ * Official YouTube Data API v3 Search (Zero HTML scraping, zero fabricated IDs)
+ * Requires process.env.YOUTUBE_API_KEY. Returns honest status on missing key or quota error.
  */
-async function searchYouTubeMusicCatalog(query, limit = 30) {
+async function callYouTubeDataApiSearch(query, maxResults = 5) {
+  const qClean = (query || '').trim();
+  if (!qClean) {
+    return {
+      available: false,
+      reason: 'EMPTY_QUERY',
+      message: 'A search query is required for YouTube search.',
+      items: []
+    };
+  }
+
+  const apiKey = process.env.YOUTUBE_API_KEY?.trim();
+  if (!apiKey) {
+    return {
+      available: false,
+      reason: 'YOUTUBE_API_KEY_MISSING',
+      message: 'Official YouTube playback requires YOUTUBE_API_KEY on the server. Using available iTunes audio previews instead.',
+      items: []
+    };
+  }
+
   try {
-    const qClean = (query || '').trim();
-    if (!qClean) return [];
-
-    const searchTerms = /(song|music|track|remix|dj|mix|audio)/i.test(qClean) ? qClean : `${qClean} song`;
-    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(searchTerms)}`;
-
-    const res = await axios.get(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9',
+    const res = await axios.get('https://www.googleapis.com/youtube/v3/search', {
+      params: {
+        part: 'snippet',
+        q: qClean,
+        type: 'video',
+        videoEmbeddable: 'true',
+        videoCategoryId: '10',
+        maxResults: Math.min(Math.max(1, Number(maxResults) || 5), 25),
+        key: apiKey
       },
-      timeout: 3500,
+      timeout: 4500
     });
 
-    const html = res.data;
-    const results = [];
-    const seenIds = new Set();
+    const items = Array.isArray(res.data?.items)
+      ? res.data.items.filter(it => it?.id?.videoId)
+      : [];
 
-    const jsonStart = html.indexOf('var ytInitialData = ');
-    if (jsonStart !== -1) {
-      try {
-        const after = html.slice(jsonStart + 20);
-        const jsonEnd = after.indexOf(';</script>');
-        const data = JSON.parse(after.slice(0, jsonEnd));
-        const contents = data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents || [];
+    return {
+      available: true,
+      reason: null,
+      message: null,
+      items
+    };
+  } catch (err) {
+    const status = err.response?.status;
+    const apiErr = err.response?.data?.error;
+    const reasons = (apiErr?.errors || []).map(e => String(e.reason || '').toLowerCase());
+    const lowerMsg = String(apiErr?.message || err.message || '').toLowerCase();
 
-        for (const item of contents) {
-          const vr = item.videoRenderer;
-          if (vr && vr.videoId && !seenIds.has(vr.videoId)) {
-            seenIds.add(vr.videoId);
-
-            let rawTitle = vr.title?.runs?.[0]?.text || '';
-            let cleanTitle = rawTitle
-              .replace(/\[.*?\]|\(.*?\)/g, '')
-              .replace(/\|.*$/g, '')
-              .replace(/Official (Music )?(Video|Audio)/gi, '')
-              .replace(/Full (Video|Audio) Song/gi, '')
-              .replace(/4K|HD|HQ/gi, '')
-              .replace(/\s+/g, ' ')
-              .trim();
-            if (!cleanTitle) cleanTitle = rawTitle;
-
-            const artist = vr.ownerText?.runs?.[0]?.text || 'Universal Artist';
-            const duration = vr.lengthText?.simpleText || '3:30';
-            const views = vr.viewCountText?.simpleText || 'Worldwide Hit';
-            const thumbnail = `https://i.ytimg.com/vi/${vr.videoId}/hqdefault.jpg`;
-
-            results.push({
-              title: cleanTitle,
-              artist: artist,
-              album: 'YouTube Worldwide Audio',
-              duration: duration,
-              streamCount: views,
-              popularity: 92,
-              reason: 'YouTube Worldwide Catalog',
-              artworkUrl: thumbnail,
-              previewUrl: null,
-              spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(cleanTitle + ' ' + artist)}`,
-              youtubeUrl: `https://www.youtube.com/watch?v=${vr.videoId}`,
-              candidateVideoIds: [vr.videoId],
-              youtubeVideoId: vr.videoId,
-              source: 'youtube'
-            });
-
-            if (results.length >= limit) break;
-          }
-        }
-      } catch (err) {}
+    if (
+      status === 429 ||
+      reasons.some(r => r.includes('quota') || r.includes('limitexceeded') || r.includes('ratelimit')) ||
+      lowerMsg.includes('quota')
+    ) {
+      return {
+        available: false,
+        reason: 'YOUTUBE_QUOTA_EXCEEDED',
+        message: 'YouTube Data API quota exceeded. Using available iTunes audio previews until quota resets.',
+        items: []
+      };
     }
 
-    return results;
-  } catch (err) {
+    return {
+      available: false,
+      reason: 'YOUTUBE_API_ERROR',
+      message: apiErr?.message
+        ? `YouTube Data API unavailable: ${apiErr.message}`
+        : 'YouTube Data API search is currently unavailable. Using available iTunes audio previews instead.',
+      items: []
+    };
+  }
+}
+
+/**
+ * Official YouTube Music Search via YouTube Data API v3.
+ * Never scrapes YouTube HTML; returns [] honestly when YOUTUBE_API_KEY is missing or quota is exhausted.
+ */
+async function searchYouTubeMusicCatalog(query, limit = 15) {
+  const qClean = (query || '').trim();
+  if (!qClean) return [];
+
+  const apiResult = await callYouTubeDataApiSearch(qClean, Math.min(limit, 25));
+  if (!apiResult.available || apiResult.items.length === 0) {
     return [];
   }
+
+  return apiResult.items.slice(0, limit).map(item => {
+    const videoId = item.id.videoId;
+    const snippet = item.snippet || {};
+    const rawTitle = snippet.title || '';
+    const cleanTitle = rawTitle
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&amp;/g, '&')
+      .replace(/\[.*?\]|\(.*?\)/g, '')
+      .replace(/\|.*$/g, '')
+      .replace(/Official (Music )?(Video|Audio)/gi, '')
+      .replace(/Full (Video|Audio) Song/gi, '')
+      .replace(/4K|HD|HQ/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim() || rawTitle;
+
+    const artist = snippet.channelTitle || 'YouTube Artist';
+    const thumbnail = snippet.thumbnails?.high?.url ||
+      snippet.thumbnails?.medium?.url ||
+      `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    return {
+      title: cleanTitle,
+      artist,
+      album: 'YouTube Official Embed',
+      duration: '3:30',
+      streamCount: 'YouTube Data API',
+      popularity: 92,
+      reason: 'Official YouTube Data API Result',
+      artworkUrl: thumbnail,
+      previewUrl: null,
+      spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(cleanTitle + ' ' + artist)}`,
+      youtubeUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      candidateVideoIds: [videoId],
+      youtubeVideoId: videoId,
+      source: 'youtube'
+    };
+  });
 }
 
 /**
@@ -1506,55 +1556,51 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
 }
 
 /**
- * High-Precision YouTube Video ID Extractor (Cached for instant on-demand playback)
+ * Official YouTube Data API v3 Video ID Lookup (Cached only on successful API responses)
+ * Returns { videoIds, videoId, available, reason, message }. Never scrapes YouTube HTML.
  */
 async function getCandidateVideoIds(title, artist = '') {
-  const cacheKey = `${title.toLowerCase()}::${artist.toLowerCase()}`;
-  if (candidateVideoCache.has(cacheKey)) {
-    return candidateVideoCache.get(cacheKey);
+  const cleanTitle = (title || '').trim();
+  const cleanArtist = (artist || '').trim();
+  const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
+
+  if (process.env.YOUTUBE_API_KEY?.trim() && candidateVideoCache.has(cacheKey)) {
+    const cached = candidateVideoCache.get(cacheKey);
+    return {
+      videoIds: cached,
+      videoId: cached[0] || null,
+      available: cached.length > 0,
+      reason: cached.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
+      message: cached.length > 0 ? null : 'No embeddable YouTube videos were found for this track.'
+    };
   }
 
-  const primaryArtist = (artist || '').split(',')[0].split('&')[0].trim();
-  const q = `${title} ${primaryArtist} official song`;
-  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+  const primaryArtist = cleanArtist.split(',')[0].split('&')[0].trim();
+  const q = `${cleanTitle} ${primaryArtist} official`.trim();
+  const apiResult = await callYouTubeDataApiSearch(q, 4);
 
-  try {
-    const res = await axios.get(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      },
-      timeout: 2500,
-    });
-
-    const html = res.data;
-    const regex = /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"/g;
-    const ids = [];
-    let match;
-    while ((match = regex.exec(html)) !== null) {
-      const id = match[1];
-      if (!ids.includes(id)) {
-        ids.push(id);
-      }
-      if (ids.length >= 4) break;
-    }
-
-    if (ids.length === 0) {
-      const fallbackRegex = /watch\?v=([a-zA-Z0-9_-]{11})/g;
-      while ((match = fallbackRegex.exec(html)) !== null) {
-        const id = match[1];
-        if (!ids.includes(id)) {
-          ids.push(id);
-        }
-        if (ids.length >= 4) break;
-      }
-    }
-
-    const result = ids.slice(0, 4);
-    candidateVideoCache.set(cacheKey, result);
-    return result;
-  } catch (err) {
-    return [];
+  if (!apiResult.available) {
+    return {
+      videoIds: [],
+      videoId: null,
+      available: false,
+      reason: apiResult.reason,
+      message: apiResult.message
+    };
   }
+
+  const ids = apiResult.items.map(it => it.id.videoId).filter(Boolean).slice(0, 4);
+  if (ids.length > 0) {
+    candidateVideoCache.set(cacheKey, ids);
+  }
+
+  return {
+    videoIds: ids,
+    videoId: ids[0] || null,
+    available: ids.length > 0,
+    reason: ids.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
+    message: ids.length > 0 ? null : 'No embeddable YouTube videos were found for this track.'
+  };
 }
 
 

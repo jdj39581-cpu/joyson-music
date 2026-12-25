@@ -132,55 +132,109 @@ async function getAccessToken() {
 const spotifyPlaylistCache = new Map();
 
 /**
- * Public embed extractor fallback for public Spotify playlist URLs when unauthenticated
+ * Validate and extract a Spotify playlist ID from a URL, URI, shortlink, or bare ID.
+ * Rejects non-Spotify URLs and non-playlist Spotify links (tracks/albums/etc.).
+ */
+async function parseSpotifyPlaylistId(playlistIdOrUrl) {
+  let raw = String(playlistIdOrUrl || '').trim();
+  if (!raw) {
+    const err = new Error('Please paste a public Spotify playlist URL.');
+    err.statusCode = 400;
+    err.code = 'INVALID_SPOTIFY_URL';
+    throw err;
+  }
+
+  // Only resolve known Spotify shortlinks
+  if (/^https?:\/\/(spotify\.link|spoti\.fi)\//i.test(raw)) {
+    try {
+      const redirectRes = await axios.head(raw, { maxRedirects: 5, timeout: 5000 });
+      if (redirectRes.request?.res?.responseUrl) {
+        raw = redirectRes.request.res.responseUrl;
+      }
+    } catch (e) {
+      const err = new Error('Could not resolve Spotify short link. Please paste the full open.spotify.com/playlist/... URL.');
+      err.statusCode = 400;
+      err.code = 'INVALID_SPOTIFY_URL';
+      throw err;
+    }
+  }
+
+  // Accept official open.spotify.com/playlist/<id> URLs (with optional intl prefix or query params)
+  const urlMatch = raw.match(/^https?:\/\/open\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:embed\/)?playlist\/([a-zA-Z0-9]{15,32})(?:[/?#]|$)/i);
+  if (urlMatch) return urlMatch[1];
+
+  // Accept spotify:playlist:<id> URI
+  const uriMatch = raw.match(/^spotify:playlist:([a-zA-Z0-9]{15,32})$/i);
+  if (uriMatch) return uriMatch[1];
+
+  // Accept bare Spotify playlist ID (15-32 alphanumeric chars)
+  if (/^[a-zA-Z0-9]{15,32}$/.test(raw)) return raw;
+
+  const err = new Error('Invalid Spotify playlist URL. Use a link like https://open.spotify.com/playlist/...');
+  err.statusCode = 400;
+  err.code = 'INVALID_SPOTIFY_URL';
+  throw err;
+}
+
+/**
+ * Public playlist importer using Spotify's official oEmbed endpoint and public embed metadata.
+ * Works without Spotify Premium or OAuth login. Never fabricates tracks if retrieval fails.
  */
 async function importSpotifyPlaylist(playlistIdOrUrl) {
-  let playlistId = (playlistIdOrUrl || '').trim();
-
-  if (playlistId.includes('spotify.link') || playlistId.includes('spoti.fi')) {
-    try {
-      const redirectRes = await axios.head(playlistId, { maxRedirects: 5, timeout: 5000 });
-      if (redirectRes.request?.res?.responseUrl) {
-        playlistId = redirectRes.request.res.responseUrl;
-      }
-    } catch (e) {}
-  }
-
-  const match = playlistId.match(/playlist[\/:]([a-zA-Z0-9]+)/);
-  if (match) {
-    playlistId = match[1];
-  }
+  const playlistId = await parseSpotifyPlaylistId(playlistIdOrUrl);
 
   if (spotifyPlaylistCache.has(playlistId)) {
     return spotifyPlaylistCache.get(playlistId);
   }
 
-  const url = `https://open.spotify.com/embed/playlist/${playlistId}`;
-  const res = await axios.get(url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    },
-    timeout: 7000
-  });
+  const canonicalUrl = `https://open.spotify.com/playlist/${playlistId}`;
+  const embedUrl = `https://open.spotify.com/embed/playlist/${playlistId}`;
 
-  const html = res.data;
-  const tag = '<script id="__NEXT_DATA__" type="application/json">';
-  const idx = html.indexOf(tag);
-  if (idx === -1) throw new Error('Spotify playlist data not found');
+  // Fetch official Spotify oEmbed metadata in parallel with public embed player payload
+  const [oembedRes, embedRes] = await Promise.allSettled([
+    axios.get(`https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 6000 }),
+    axios.get(embedUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+      },
+      timeout: 7000
+    })
+  ]);
 
-  const after = html.slice(idx + tag.length);
-  const end = after.indexOf('</script>');
-  const data = JSON.parse(after.slice(0, end));
-  const entity = data.props?.pageProps?.state?.data?.entity;
+  const oembed = oembedRes.status === 'fulfilled' ? oembedRes.value?.data : null;
+  let entity = null;
 
-  if (!entity) throw new Error('Could not parse Spotify playlist (ensure it is Public)');
+  if (embedRes.status === 'fulfilled' && typeof embedRes.value?.data === 'string') {
+    const html = embedRes.value.data;
+    const tag = '<script id="__NEXT_DATA__" type="application/json">';
+    const idx = html.indexOf(tag);
+    if (idx !== -1) {
+      const after = html.slice(idx + tag.length);
+      const end = after.indexOf('</script>');
+      if (end !== -1) {
+        try {
+          const data = JSON.parse(after.slice(0, end));
+          entity = data.props?.pageProps?.state?.data?.entity || null;
+        } catch (e) {}
+      }
+    }
+  }
 
-  const images = entity.visualIdentity?.image || [];
-  const coverImage = images.length > 0
-    ? (images[images.length - 1]?.url || images[0]?.url)
-    : 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600';
+  if (!entity && !oembed) {
+    const err = new Error('Could not retrieve this Spotify playlist. Make sure it is a Public playlist and try again.');
+    err.statusCode = 422;
+    err.code = 'SPOTIFY_PLAYLIST_UNAVAILABLE';
+    throw err;
+  }
 
-  const rawTrackList = entity.trackList || [];
+  const images = entity?.visualIdentity?.image || [];
+  const coverImage =
+    oembed?.thumbnail_url ||
+    (images.length > 0 ? (images[images.length - 1]?.url || images[0]?.url) : null) ||
+    'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600';
+
+  const rawTrackList = entity?.trackList || [];
+  const title = entity?.name || oembed?.title || 'Spotify Playlist';
   const resolvedArtworks = new Array(rawTrackList.length).fill(coverImage);
   const topTracks = rawTrackList.slice(0, 15);
 
@@ -214,17 +268,17 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
       spotifyUri: uri,
       title: t.title,
       artist: t.subtitle,
-      album: entity.name || 'Spotify Playlist',
+      album: title,
       duration: formatDurationMs(durationMs),
       durationMs: durationMs || 210000,
       durationSeconds: durationMs ? Math.round(durationMs / 1000) : 210,
-      streamCount: 'Spotify Official',
+      streamCount: 'Spotify Public',
       popularity: 98 - (i % 20),
-      reason: 'Official Spotify Track',
+      reason: 'Imported from Public Spotify Playlist',
       artworkUrl: resolvedArtworks[i] || coverImage,
       previewUrl: t.audioPreview?.url || null,
-      spotifyUrl: `https://open.spotify.com/track/${trackId}`,
-      youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(t.title + ' ' + t.subtitle)}`,
+      spotifyUrl: trackId ? `https://open.spotify.com/track/${trackId}` : canonicalUrl,
+      youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent((t.title || '') + ' ' + (t.subtitle || ''))}`,
       candidateVideoIds: [],
       youtubeVideoId: null,
       isSpotify: true,
@@ -232,19 +286,33 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
     };
   });
 
+  const partial = tracks.length === 0;
   const playlistResult = {
     id: `spotify_${playlistId}`,
     spotifyPlaylistId: playlistId,
-    title: entity.name,
-    description: entity.description || 'Official Spotify Playlist',
+    title,
+    description: entity?.description || (partial
+      ? 'Metadata retrieved via official Spotify oEmbed. Tracklist is currently restricted or unavailable without full Spotify API access.'
+      : 'Public Spotify Playlist imported without Spotify Premium'),
     emoji: '🟢',
     color: 'from-[#1ed760] to-slate-900',
     artworkUrl: coverImage,
+    spotifyUrl: canonicalUrl,
+    embedUrl: oembed?.iframe_url || embedUrl,
+    trackCount: tracks.length,
+    tracksCount: tracks.length,
     tracks,
+    source: partial ? 'spotify_oembed' : 'spotify_public_embed',
+    partial,
+    notice: partial
+      ? 'Playlist title and artwork were loaded via official Spotify oEmbed, but Spotify did not expose individual tracks for this link.'
+      : null,
     isSpotify: true
   };
 
-  spotifyPlaylistCache.set(playlistId, playlistResult);
+  if (!partial) {
+    spotifyPlaylistCache.set(playlistId, playlistResult);
+  }
   return playlistResult;
 }
 
@@ -809,6 +877,7 @@ async function createAndPopulateSpotifyPlaylist(userAccessToken, spotifyUserId, 
 
 module.exports = {
   SPOTIFY_SCOPES,
+  parseSpotifyPlaylistId,
   getAccessToken,
   importSpotifyPlaylist,
   getSpotifyPlaylist,
