@@ -78,9 +78,10 @@ export default function LyricsTheater({
   const lines = lyricsState?.lyrics || [];
   const isSynced = Boolean(lyricsState?.synced && lines.length > 0);
 
-  // Compute exact active lyric line for current playback position
+  // Compute exact active lyric line for current playback position (-1 before first timestamp!)
   const activeLyricIndex = (() => {
     if (!isSynced) return -1;
+    if (adjustedTime < lines[0].time) return -1;
     let active = 0;
     for (let i = 0; i < lines.length; i++) {
       if (adjustedTime >= lines[i].time) {
@@ -145,13 +146,14 @@ export default function LyricsTheater({
         <div className="h-full flex flex-col items-center justify-center py-12 gap-3 text-cyan-200/80">
           <div className="w-9 h-9 rounded-full border-2 border-cyan-400/20 border-t-cyan-400 animate-spin shadow-[0_0_20px_rgba(34,211,238,0.4)]" />
           <p className="text-xs sm:text-sm font-semibold tracking-wide">
-            Fetching verified timestamped lyrics...
+            Fetching synchronized lyrics...
           </p>
         </div>
       );
     }
 
     if (isSynced) {
+      const isShortPreview = playbackSource === "audio" && duration > 0 && duration <= 35;
       return (
         <div
           ref={scrollRef}
@@ -161,6 +163,12 @@ export default function LyricsTheater({
             largeMode ? "px-6 sm:px-14 md:px-20 py-28 space-y-6" : "px-4 sm:px-8 py-16 space-y-3"
           }`}
         >
+          {isShortPreview && (
+            <div className="mb-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-500/10 border border-cyan-400/25 text-cyan-200 text-[11px] font-semibold">
+              <Clock className="w-3.5 h-3.5" />
+              <span>30s preview playing — full-song timestamps shown</span>
+            </div>
+          )}
           {lines.map((line, idx) => {
             const isActive = idx === activeLyricIndex;
             const isPast = idx < activeLyricIndex;
@@ -219,7 +227,7 @@ export default function LyricsTheater({
       );
     }
 
-    // Verified Unsynchronized Plain Lyrics
+    // Plain Unsynchronized Lyrics (community-submitted)
     if (lyricsState?.found && lyricsState?.plainLines?.length > 0) {
       return (
         <div
@@ -228,7 +236,7 @@ export default function LyricsTheater({
         >
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-200 text-[11px] font-semibold mb-3">
             <Clock className="w-3.5 h-3.5" />
-            <span>{lyricsState.message || "Timestamped sync unavailable • Displaying verified plain lyrics"}</span>
+            <span>{lyricsState.message || "Plain lyrics available (not synchronized)"}</span>
           </div>
           {lyricsState.plainLines.map((line, i) => (
             <p key={i} className={`${largeMode ? "text-lg sm:text-2xl" : "text-sm"} text-slate-200/90 leading-relaxed font-medium`}>
@@ -247,10 +255,14 @@ export default function LyricsTheater({
         </div>
         <div className="space-y-1 max-w-md">
           <h4 className="text-sm sm:text-base font-bold text-white">
-            Synchronized Lyrics Unavailable
+            {lyricsState?.ambiguityDetected
+              ? "Multiple versions found; language confirmation required"
+              : lyricsState?.instrumental
+                ? "Instrumental Track"
+                : "Lyrics unavailable"}
           </h4>
           <p className="text-xs text-slate-400 leading-relaxed">
-            {lyricsState?.message || "Verified timestamped lyrics could not be found for this track."}
+            {lyricsState?.message || "Synchronized lyrics could not be found for this track."}
           </p>
         </div>
       </div>
@@ -284,20 +296,28 @@ export default function LyricsTheater({
                 </span>
                 {lyricsState?.loading ? (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/30 font-bold">
-                    Syncing...
+                    Fetching synchronized lyrics...
                   </span>
                 ) : isSynced ? (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 font-bold flex items-center gap-1 shadow-[0_0_12px_rgba(34,211,238,0.25)]">
                     <CheckCircle2 className="w-3 h-3 text-cyan-300" />
-                    <span>Live Synced • {lyricsState.source || "LRC"}</span>
+                    <span>Synchronized • {lyricsState.source || "LRCLIB"} (community)</span>
+                  </span>
+                ) : lyricsState?.instrumental ? (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 border border-cyan-400/30 font-bold">
+                    Instrumental • {lyricsState.source || "LRCLIB"}
                   </span>
                 ) : lyricsState?.found ? (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-200 border border-amber-400/30 font-bold">
-                    Plain Lyrics
+                    Plain lyrics (not synchronized) • {lyricsState.source || "LRCLIB"}
+                  </span>
+                ) : lyricsState?.ambiguityDetected ? (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-200 border border-amber-400/30 font-bold">
+                    Language confirmation needed
                   </span>
                 ) : (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/10 text-slate-300 font-bold">
-                    No Synced Lyrics
+                    Lyrics unavailable
                   </span>
                 )}
               </div>

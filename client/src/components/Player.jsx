@@ -762,18 +762,21 @@ export default function Player({
     }
   };
 
-  // High-precision 80ms time sync across YouTube Engine and HTML5 Audio
+  // High-precision 80ms media-clock time sync across YouTube Engine and HTML5 Audio
+  // Reads directly from the media engine clock so playback speed changes stay drift-free!
+  const lastReportedTimeRef = useRef(-1);
   useEffect(() => {
     syncIntervalRef.current = setInterval(() => {
       if (isDraggingScrubberRef.current) return;
 
-      // 1. YouTube Audio Engine
+      // 1. YouTube Official Embed Engine
       if (activeEngineRef.current === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.getPlayerState === 'function') {
         try {
           const state = ytPlayerRef.current.getPlayerState();
           if (state === 1) { // PLAYING
             const time = ytPlayerRef.current.getCurrentTime();
-            if (typeof time === 'number' && !isNaN(time)) {
+            if (typeof time === 'number' && !isNaN(time) && Math.abs(time - lastReportedTimeRef.current) >= 0.04) {
+              lastReportedTimeRef.current = time;
               setCurrentTime(time);
             }
             const fullDur = ytPlayerRef.current.getDuration();
@@ -786,7 +789,11 @@ export default function Player({
       // 2. HTML5 Audio Engine
       if (activeEngineRef.current === 'audio' && audioRef.current && !audioRef.current.paused) {
         if (typeof audioRef.current.currentTime === 'number' && !isNaN(audioRef.current.currentTime)) {
-          setCurrentTime(audioRef.current.currentTime);
+          const t = audioRef.current.currentTime;
+          if (Math.abs(t - lastReportedTimeRef.current) >= 0.04) {
+            lastReportedTimeRef.current = t;
+            setCurrentTime(t);
+          }
         }
         if (audioRef.current.duration && !isNaN(audioRef.current.duration)) {
           setDuration(audioRef.current.duration);
@@ -1012,6 +1019,7 @@ export default function Player({
     lastLyricsFetchedWithDurRef.current = Boolean(durSec);
 
     let cancelled = false;
+    const controller = new AbortController();
     setActiveVariantIndex(-1);
     setLyricsSyncOffset(0);
     setLyricsState(prev => ({ ...prev, loading: true, lyrics: [], plainLines: [], variants: [], message: null }));
@@ -1024,7 +1032,7 @@ export default function Player({
     if (activeTrack.language) params.set("language", String(activeTrack.language));
     if (durSec) params.set("duration", String(durSec));
 
-    fetch(`/api/lyrics?${params.toString()}`)
+    fetch(`/api/lyrics?${params.toString()}`, { signal: controller.signal })
       .then(res => res.json())
       .then(data => {
         if (cancelled) return;
@@ -1046,8 +1054,8 @@ export default function Player({
           primaryLyrics: Array.isArray(data.lyrics) ? data.lyrics : []
         });
       })
-      .catch(() => {
-        if (cancelled) return;
+      .catch((err) => {
+        if (cancelled || err?.name === "AbortError") return;
         // Clear ref on network error so retrying this track can refetch cleanly
         activeLyricsTrackKeyRef.current = "";
         setLyricsState({
@@ -1063,7 +1071,10 @@ export default function Player({
         });
       });
 
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [activeTrack?.title, activeTrack?.artist, activeTrack?.album, activeTrack?.language, activeTrack?.duration, activeTrack?.durationKnown, isPlaying, duration, activePlaybackEngine]);
 
   const handleReportIncorrectLyrics = async (reason = "other") => {

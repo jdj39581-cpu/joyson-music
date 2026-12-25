@@ -3,9 +3,15 @@ const axios = require('axios');
 
 const LYRICS_USER_AGENT = 'AuraBeatMusicPlayer/2.0 (https://joyson-music.onrender.com)';
 const MAX_CACHE_ENTRIES = 500;
-const POSITIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for verified matches
-const NEGATIVE_CACHE_TTL_MS = 30 * 60 * 1000; // 30 mins for plain / instrumental / misses
-const lyricsCache = new Map();
+const SYNCED_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for synchronized LRC matches
+const PLAIN_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour for plain / instrumental matches
+const MISS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 mins for genuine misses (never used for network errors)
+
+// Separate caches so synchronized lyrics, plain lyrics, and misses never contaminate each other
+const syncedLyricsCache = new Map();
+const plainLyricsCache = new Map();
+const missLyricsCache = new Map();
+const inFlightLyricsRequests = new Map();
 
 const VERSION_TAG_PATTERNS = [
   ['live', /\blive\b|\bin concert\b/i],
@@ -111,7 +117,51 @@ function isGenericAlbum(album) {
 }
 
 function clearLyricsCache() {
-  lyricsCache.clear();
+  syncedLyricsCache.clear();
+  plainLyricsCache.clear();
+  missLyricsCache.clear();
+  inFlightLyricsRequests.clear();
+}
+
+function getCacheStats() {
+  return {
+    syncedCount: syncedLyricsCache.size,
+    plainCount: plainLyricsCache.size,
+    missCount: missLyricsCache.size,
+    inFlightCount: inFlightLyricsRequests.size
+  };
+}
+
+function cacheSetBounded(map, key, value, ttlMs) {
+  if (map.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = map.keys().next().value;
+    map.delete(firstKey);
+  }
+  map.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+function cacheGetFresh(map, key) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    map.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+async function axiosGetWithRetry(url, config, retries = 1) {
+  try {
+    return await axios.get(url, config);
+  } catch (err) {
+    const status = err.response?.status;
+    const isTransient = !err.response || status === 429 || status >= 500;
+    if (retries > 0 && isTransient) {
+      await new Promise(resolve => setTimeout(resolve, 350));
+      return axiosGetWithRetry(url, config, retries - 1);
+    }
+    throw err;
+  }
 }
 
 function normalizeText(str) {
@@ -396,7 +446,7 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null, ta
     if (durationSec && durationSec > 20) getParams.duration = Math.round(durationSec);
     searchQueries.push(`lrclib:get(${cleanedTitle} | ${primaryArtist}${getParams.duration ? ` | ${getParams.duration}s` : ''})`);
     requests.push(
-      axios.get('https://lrclib.net/api/get', { params: getParams, headers, timeout: 3000 })
+      axiosGetWithRetry('https://lrclib.net/api/get', { params: getParams, headers, timeout: 3500 }, 1)
         .then(r => (r.data ? [r.data] : []))
         .catch(err => {
           if (!err.response || err.response.status >= 500 || err.response.status === 429) hadNetworkError = true;
@@ -405,11 +455,11 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null, ta
     );
     searchQueries.push(`lrclib:search(track=${cleanedTitle}, artist=${primaryArtist})`);
     requests.push(
-      axios.get('https://lrclib.net/api/search', {
+      axiosGetWithRetry('https://lrclib.net/api/search', {
         params: { track_name: cleanedTitle, artist_name: primaryArtist },
         headers,
-        timeout: 3500
-      }).then(r => (Array.isArray(r.data) ? r.data : [])).catch(err => {
+        timeout: 4000
+      }, 1).then(r => (Array.isArray(r.data) ? r.data : [])).catch(err => {
         if (!err.response || err.response.status >= 500 || err.response.status === 429) hadNetworkError = true;
         return [];
       })
@@ -420,11 +470,11 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null, ta
     const qVal = primaryArtist ? `${cleanedTitle} ${primaryArtist}` : cleanedTitle;
     searchQueries.push(`lrclib:search(q=${qVal})`);
     requests.push(
-      axios.get('https://lrclib.net/api/search', {
+      axiosGetWithRetry('https://lrclib.net/api/search', {
         params: { q: qVal },
         headers,
-        timeout: 3500
-      }).then(r => (Array.isArray(r.data) ? r.data : [])).catch(err => {
+        timeout: 4000
+      }, 1).then(r => (Array.isArray(r.data) ? r.data : [])).catch(err => {
         if (!err.response || err.response.status >= 500 || err.response.status === 429) hadNetworkError = true;
         return [];
       })
@@ -437,11 +487,11 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null, ta
     const langQ = `${cleanedTitle} ${targetLanguage}`;
     searchQueries.push(`lrclib:search(q=${langQ})`);
     requests.push(
-      axios.get('https://lrclib.net/api/search', {
+      axiosGetWithRetry('https://lrclib.net/api/search', {
         params: { q: langQ },
         headers,
-        timeout: 3500
-      }).then(r => (Array.isArray(r.data) ? r.data : [])).catch(() => [])
+        timeout: 4000
+      }, 1).then(r => (Array.isArray(r.data) ? r.data : [])).catch(() => [])
     );
   }
 
@@ -627,7 +677,7 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null, ta
         variants: [],
         plainLyrics: best.plainLyrics,
         plainLines,
-        message: 'Real-time timestamps are unavailable for this track. Showing plain lyrics (not synchronized).'
+        message: 'Real-time timestamps are unavailable for this track. Showing plain lyrics from LRCLIB (not synchronized).'
       }
     };
   }
@@ -662,7 +712,7 @@ async function fetchPlainFromLyricsOvh(title, artist) {
           lyrics: [],
           plainLyrics: plainLines.join('\n'),
           plainLines,
-          message: 'Real-time timestamps are unavailable for this track. Showing verified plain lyrics.'
+          message: 'Real-time timestamps are unavailable for this track. Showing plain lyrics from Lyrics.ovh (not synchronized).'
         };
       }
     }
@@ -699,81 +749,97 @@ async function getSynchronizedLyrics({ title, artist = '', album = '', duration 
   const normAlbum = isGenericAlbum(album) ? '' : normalizeText(album);
   const normLang = String(language || '').toLowerCase().trim();
   const versionKey = [...extractVersionTags(title)].sort().join(',');
-  const cacheKey = `${normalizeText(cleanTrackTitle(title))}::${versionKey}::${normalizeText(extractPrimaryArtist(artist))}::${normAlbum}::${normLang}::${durationSec ? Math.round(durationSec / 10) : 'any'}`;
+  const providerKey = 'lrclib';
+  const cacheKey = `${providerKey}::${normalizeText(cleanTrackTitle(title))}::${versionKey}::${normalizeText(extractPrimaryArtist(artist))}::${normAlbum}::${normLang}::${durationSec ? Math.round(durationSec / 10) : 'any'}`;
 
-  const cached = lyricsCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return {
-      ...cached.value,
-      diagnostics: {
-        ...(cached.value.diagnostics || {}),
-        cacheStatus: 'hit'
-      }
-    };
+  // Prefer synchronized cache first, then plain cache, then short-TTL miss cache
+  const cachedSynced = cacheGetFresh(syncedLyricsCache, cacheKey);
+  if (cachedSynced) {
+    return { ...cachedSynced, diagnostics: { ...(cachedSynced.diagnostics || {}), cacheStatus: 'hit', cacheTier: 'synced' } };
   }
-  if (cached) {
-    lyricsCache.delete(cacheKey);
+  const cachedPlain = cacheGetFresh(plainLyricsCache, cacheKey);
+  if (cachedPlain) {
+    return { ...cachedPlain, diagnostics: { ...(cachedPlain.diagnostics || {}), cacheStatus: 'hit', cacheTier: 'plain' } };
   }
-
-  const lrcLookup = await fetchFromLrclib(title, artist, album, durationSec, normLang);
-  let result = lrcLookup.result;
-  const hadNetworkError = lrcLookup.hadNetworkError;
-  const searchQueries = lrcLookup.searchQueries || [];
-  const ambiguityDetected = Boolean(lrcLookup.ambiguityDetected);
-
-  // Do NOT fall back to unverified Lyrics.ovh results on wrong-script/ambiguity/instrumental conflicts.
-  // Never claim unverified third-party text is a verified match.
-  if (!result) {
-    result = {
-      found: false,
-      synced: false,
-      instrumental: false,
-      ambiguityDetected: false,
-      source: null,
-      trackName: title,
-      artistName: artist,
-      lyrics: [],
-      variants: [],
-      plainLines: [],
-      message: 'Lyrics unavailable for this track.'
-    };
+  const cachedMiss = cacheGetFresh(missLyricsCache, cacheKey);
+  if (cachedMiss) {
+    return { ...cachedMiss, diagnostics: { ...(cachedMiss.diagnostics || {}), cacheStatus: 'hit', cacheTier: 'miss' } };
   }
 
-  result.diagnostics = {
-    query: {
-      title: String(title).trim(),
-      artist: String(artist || '').trim(),
-      album: String(album || '').trim(),
-      duration: durationSec,
-      language: normLang || null
-    },
-    provider: result.source || 'LRCLIB',
-    searchQueries,
-    selectedResult: result.found
-      ? {
-          id: result.candidateId || null,
-          trackName: result.trackName || null,
-          artistName: result.artistName || null,
-          albumName: result.albumName || null,
-          duration: result.duration || null,
-          detectedScript: result.detectedScript || 'unknown',
-          confidence: result.confidence || null
-        }
-      : null,
-    cacheStatus: 'miss',
-    ambiguityDetected
-  };
+  // Deduplicate concurrent requests for the exact same track identity
+  if (inFlightLyricsRequests.has(cacheKey)) {
+    return inFlightLyricsRequests.get(cacheKey);
+  }
 
-  // Never permanently cache transient provider/network failures
-  if (!hadNetworkError || result.found) {
-    const ttl = result.found && result.synced ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS;
-    if (lyricsCache.size >= MAX_CACHE_ENTRIES) {
-      const firstKey = lyricsCache.keys().next().value;
-      lyricsCache.delete(firstKey);
+  const lookupPromise = (async () => {
+    const lrcLookup = await fetchFromLrclib(title, artist, album, durationSec, normLang);
+    let result = lrcLookup.result;
+    const hadNetworkError = lrcLookup.hadNetworkError;
+    const searchQueries = lrcLookup.searchQueries || [];
+    const ambiguityDetected = Boolean(lrcLookup.ambiguityDetected);
+
+    // Do NOT fall back to unverified Lyrics.ovh results on wrong-script/ambiguity/instrumental conflicts.
+    if (!result) {
+      result = {
+        found: false,
+        synced: false,
+        instrumental: false,
+        ambiguityDetected: false,
+        source: null,
+        trackName: title,
+        artistName: artist,
+        lyrics: [],
+        variants: [],
+        plainLines: [],
+        message: 'Lyrics unavailable for this track.'
+      };
     }
-    lyricsCache.set(cacheKey, { value: result, expiresAt: Date.now() + ttl });
+
+    result.diagnostics = {
+      query: {
+        title: String(title).trim(),
+        artist: String(artist || '').trim(),
+        album: String(album || '').trim(),
+        duration: durationSec,
+        language: normLang || null
+      },
+      provider: result.source || 'LRCLIB (community-submitted)',
+      searchQueries,
+      selectedResult: result.found
+        ? {
+            id: result.candidateId || null,
+            trackName: result.trackName || null,
+            artistName: result.artistName || null,
+            albumName: result.albumName || null,
+            duration: result.duration || null,
+            detectedScript: result.detectedScript || 'unknown',
+            confidence: result.confidence || null
+          }
+        : null,
+      cacheStatus: 'miss',
+      cacheTier: result.found ? (result.synced ? 'synced' : 'plain') : 'miss',
+      ambiguityDetected
+    };
+
+    // Never cache temporary network/provider failures as permanent missing lyrics
+    if (!hadNetworkError || result.found) {
+      if (result.found && result.synced) {
+        cacheSetBounded(syncedLyricsCache, cacheKey, result, SYNCED_CACHE_TTL_MS);
+      } else if (result.found) {
+        cacheSetBounded(plainLyricsCache, cacheKey, result, PLAIN_CACHE_TTL_MS);
+      } else {
+        cacheSetBounded(missLyricsCache, cacheKey, result, MISS_CACHE_TTL_MS);
+      }
+    }
+    return result;
+  })();
+
+  inFlightLyricsRequests.set(cacheKey, lookupPromise);
+  try {
+    return await lookupPromise;
+  } finally {
+    inFlightLyricsRequests.delete(cacheKey);
   }
-  return result;
 }
 
 module.exports = {
@@ -783,5 +849,6 @@ module.exports = {
   scoreCandidate,
   extractVersionTags,
   detectScript,
-  clearLyricsCache
+  clearLyricsCache,
+  getCacheStats
 };

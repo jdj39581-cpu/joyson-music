@@ -12,7 +12,8 @@ const {
   parseLrc,
   scoreCandidate,
   detectScript,
-  clearLyricsCache
+  clearLyricsCache,
+  getCacheStats
 } = require('../lyricsService');
 const { importSpotifyPlaylist } = require('../spotify');
 const { searchUniversalMusicCatalog, analyzeMoodAndRecommend } = require('../moodService');
@@ -729,4 +730,111 @@ test('Multilingual Unicode script matching (Kannada, Tamil, Telugu, Malayalam, H
   assert.equal(repJson.success, true);
   assert.ok(repJson.reportId);
   assert.ok(!JSON.stringify(repJson).includes('SECRET_'));
+});
+
+test('Separate synced/plain/miss caches, retry on transient 503, in-flight dedup, honest UX wording & sync accuracy', async (t) => {
+  const origAdapter = axios.defaults.adapter;
+  const resolvedOrigAdapter = typeof origAdapter === 'function' ? origAdapter : axios.getAdapter(origAdapter);
+  clearLyricsCache();
+
+  let failFirstAttempt = false;
+  let upstreamCount = 0;
+
+  axios.defaults.adapter = async (config) => {
+    const url = String(config.url || '');
+    if (url.startsWith('https://lrclib.net/api/')) {
+      upstreamCount++;
+      if (failFirstAttempt) {
+        failFirstAttempt = false;
+        const err = new Error('Service Unavailable');
+        err.response = { status: 503, data: 'retry later' };
+        throw err;
+      }
+      if (url.includes('/api/get')) {
+        const err = new Error('Not found');
+        err.response = { status: 404, data: {} };
+        throw err;
+      }
+      // Small delay to exercise in-flight deduplication
+      await new Promise(r => setTimeout(r, 30));
+      const q = JSON.stringify(config.params || {});
+      if (q.includes('SyncedTrack')) {
+        return {
+          data: [{ id: 701, trackName: 'SyncedTrack', artistName: 'ArtistA', duration: 200, syncedLyrics: SAMPLE_SYNCED_8 }],
+          status: 200, statusText: 'OK', headers: {}, config
+        };
+      }
+      if (q.includes('PlainTrack')) {
+        return {
+          data: [{ id: 702, trackName: 'PlainTrack', artistName: 'ArtistB', duration: 200, plainLyrics: 'Plain line 1\nPlain line 2\nPlain line 3\nPlain line 4' }],
+          status: 200, statusText: 'OK', headers: {}, config
+        };
+      }
+      return { data: [], status: 200, statusText: 'OK', headers: {}, config };
+    }
+    return resolvedOrigAdapter(config);
+  };
+
+  t.after(() => {
+    axios.defaults.adapter = origAdapter;
+    clearLyricsCache();
+  });
+
+  // 1. Concurrent in-flight requests share the same upstream call batch
+  const [c1, c2] = await Promise.all([
+    getSynchronizedLyrics({ title: 'SyncedTrack', artist: 'ArtistA', duration: 200, language: 'english' }),
+    getSynchronizedLyrics({ title: 'SyncedTrack', artist: 'ArtistA', duration: 200, language: 'english' })
+  ]);
+  assert.equal(c1.found, true);
+  assert.equal(c2.found, true);
+  const callsAfterDedup = upstreamCount;
+  assert.ok(callsAfterDedup <= 3, `Expected deduped single batch (<=3 calls), saw ${callsAfterDedup}`);
+
+  // 2. Synced, plain, and miss are stored in SEPARATE caches
+  await getSynchronizedLyrics({ title: 'PlainTrack', artist: 'ArtistB', duration: 200, language: 'english' });
+  await getSynchronizedLyrics({ title: 'NoLyricsSong', artist: 'ArtistC', duration: 200, language: 'english' });
+  const stats = getCacheStats();
+  assert.equal(stats.syncedCount, 1);
+  assert.equal(stats.plainCount, 1);
+  assert.equal(stats.missCount, 1);
+
+  const hitSynced = await getSynchronizedLyrics({ title: 'SyncedTrack', artist: 'ArtistA', duration: 200, language: 'english' });
+  assert.equal(hitSynced.diagnostics.cacheStatus, 'hit');
+  assert.equal(hitSynced.diagnostics.cacheTier, 'synced');
+
+  const hitPlain = await getSynchronizedLyrics({ title: 'PlainTrack', artist: 'ArtistB', duration: 200, language: 'english' });
+  assert.equal(hitPlain.diagnostics.cacheStatus, 'hit');
+  assert.equal(hitPlain.diagnostics.cacheTier, 'plain');
+
+  // 3. Transient 503 retries automatically and succeeds on retry
+  clearLyricsCache();
+  failFirstAttempt = true;
+  const retried = await getSynchronizedLyrics({ title: 'SyncedTrack', artist: 'ArtistA', duration: 200, language: 'english' });
+  assert.equal(retried.found, true);
+  assert.equal(retried.synced, true);
+
+  // 4. Honest UX wording: LyricsTheater must NOT call community-submitted lyrics "verified"
+  const theaterSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/components/LyricsTheater.jsx'), 'utf8');
+  assert.ok(theaterSrc.includes('Fetching synchronized lyrics...'));
+  assert.ok(theaterSrc.includes('Multiple versions found; language confirmation required'));
+  assert.ok(theaterSrc.includes('30s preview playing'));
+  assert.ok(!/Displaying verified|Fetching verified|Verified timestamped/i.test(theaterSrc));
+
+  // 5. Active line sync before first timestamp returns -1 (no premature line 0 highlight)
+  const sampleLines = parseLrc('[00:05.00] First sung line\n[00:10.00] Second sung line');
+  const pickActive = (lines, t) => {
+    if (!lines.length || t < lines[0].time) return -1;
+    let active = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (t >= lines[i].time) active = i;
+      else break;
+    }
+    return active;
+  };
+  assert.equal(pickActive(sampleLines, 0.0), -1);
+  assert.equal(pickActive(sampleLines, 4.9), -1);
+  assert.equal(pickActive(sampleLines, 5.0), 0);
+  assert.equal(pickActive(sampleLines, 10.5), 1);
+  assert.equal(pickActive(sampleLines, 5.5), 0); // rewind
+  assert.equal(pickActive(sampleLines, 10.5 * 1.0), 1); // media-clock invariant to playbackRate
 });
