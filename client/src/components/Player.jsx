@@ -980,9 +980,12 @@ export default function Player({
     window.speechSynthesis.speak(utterance);
   };
 
-  // Automatically fetch Real-Time Synchronized Lyrics (LRCLIB LRC) whenever track changes
-  const activeLyricsTrackKeyRef = useRef("");
-  const lastLyricsFetchedWithDurRef = useRef(false);
+  // Automatically fetch Real-Time Synchronized Lyrics (LRCLIB LRC) whenever track identity changes
+  const activeLyricsRequestIdRef = useRef(0);
+  const activeLyricsAbortRef = useRef(null);
+  const activeLyricsTimeoutRef = useRef(null);
+  const inFlightLyricsKeyRef = useRef("");
+  const loadedLyricsKeyRef = useRef("");
   const trackMatchesRef = (candidate, target) => {
     if (!candidate || !target) return false;
     if (target.uri && candidate.uri) return candidate.uri === target.uri;
@@ -993,10 +996,22 @@ export default function Player({
     );
   };
 
+  // Abort any in-flight lyrics request only when Player unmounts (never on isPlaying/duration ticks)
+  useEffect(() => {
+    return () => {
+      if (activeLyricsTimeoutRef.current) clearTimeout(activeLyricsTimeoutRef.current);
+      if (activeLyricsAbortRef.current) activeLyricsAbortRef.current.abort();
+    };
+  }, []);
+
   useEffect(() => {
     if (!activeTrack?.title) {
+      if (activeLyricsTimeoutRef.current) clearTimeout(activeLyricsTimeoutRef.current);
+      if (activeLyricsAbortRef.current) activeLyricsAbortRef.current.abort();
+      activeLyricsRequestIdRef.current += 1;
+      inFlightLyricsKeyRef.current = "";
+      loadedLyricsKeyRef.current = "";
       setLyricsState({ loading: false, found: false, synced: false, source: null, lyrics: [], variants: [], plainLines: [], message: null, diagnostics: null });
-      activeLyricsTrackKeyRef.current = "";
       return;
     }
 
@@ -1014,15 +1029,32 @@ export default function Player({
       ? parseDurationToSeconds(activeTrack.duration, activeTrack.durationSeconds, activeTrack.durationMs)
       : playerLearnedDur;
     const key = `${activeTrack.title}::${activeTrack.artist || ""}::${activeTrack.album || ""}::${activeTrack.language || ""}::${durSec ? Math.round(durSec / 10) : "any"}`;
-    if (activeLyricsTrackKeyRef.current === key) return;
-    activeLyricsTrackKeyRef.current = key;
-    lastLyricsFetchedWithDurRef.current = Boolean(durSec);
 
-    let cancelled = false;
+    // Already loaded OR already fetching this exact track key: do NOT abort or restart it!
+    if (loadedLyricsKeyRef.current === key || inFlightLyricsKeyRef.current === key) {
+      return;
+    }
+
+    // Track key genuinely changed: cancel the previous track's request and start a fresh one
+    if (activeLyricsTimeoutRef.current) clearTimeout(activeLyricsTimeoutRef.current);
+    if (activeLyricsAbortRef.current) activeLyricsAbortRef.current.abort();
+
+    const reqId = ++activeLyricsRequestIdRef.current;
     const controller = new AbortController();
+    let timedOut = false;
+    activeLyricsAbortRef.current = controller;
+    inFlightLyricsKeyRef.current = key;
+    loadedLyricsKeyRef.current = "";
+
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 12000);
+    activeLyricsTimeoutRef.current = timeoutId;
+
     setActiveVariantIndex(-1);
     setLyricsSyncOffset(0);
-    setLyricsState(prev => ({ ...prev, loading: true, lyrics: [], plainLines: [], variants: [], message: null }));
+    setLyricsState(prev => ({ ...prev, loading: true, found: false, synced: false, lyrics: [], plainLines: [], variants: [], message: null }));
 
     const params = new URLSearchParams({
       title: activeTrack.title,
@@ -1033,9 +1065,23 @@ export default function Player({
     if (durSec) params.set("duration", String(durSec));
 
     fetch(`/api/lyrics?${params.toString()}`, { signal: controller.signal })
-      .then(res => res.json())
-      .then(data => {
-        if (cancelled) return;
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(res.status === 429 ? "Lyrics provider rate limit reached. Please retry shortly." : `Lyrics request failed (HTTP ${res.status}).`);
+        }
+        const data = await res.json();
+        if (!data || typeof data !== "object") {
+          throw new Error("Unexpected lyrics response format.");
+        }
+        return data;
+      })
+      .then((data) => {
+        if (reqId !== activeLyricsRequestIdRef.current) return;
+        clearTimeout(timeoutId);
+        activeLyricsTimeoutRef.current = null;
+        activeLyricsAbortRef.current = null;
+        inFlightLyricsKeyRef.current = "";
+        loadedLyricsKeyRef.current = key;
         setLyricsState({
           loading: false,
           found: Boolean(data.found),
@@ -1055,26 +1101,30 @@ export default function Player({
         });
       })
       .catch((err) => {
-        if (cancelled || err?.name === "AbortError") return;
-        // Clear ref on network error so retrying this track can refetch cleanly
-        activeLyricsTrackKeyRef.current = "";
+        if (reqId !== activeLyricsRequestIdRef.current) return;
+        clearTimeout(timeoutId);
+        activeLyricsTimeoutRef.current = null;
+        activeLyricsAbortRef.current = null;
+        inFlightLyricsKeyRef.current = "";
+        loadedLyricsKeyRef.current = "";
         setLyricsState({
           loading: false,
           found: false,
           synced: false,
+          instrumental: false,
+          ambiguityDetected: false,
           source: null,
           lyrics: [],
           variants: [],
           plainLines: [],
-          message: "Lyrics unavailable right now. Please try again.",
+          message: timedOut
+            ? "Lyrics request timed out. Please try again."
+            : (err?.message && err?.name !== "AbortError"
+                ? err.message
+                : "Lyrics unavailable right now. Please try again."),
           diagnostics: null
         });
       });
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
   }, [activeTrack?.title, activeTrack?.artist, activeTrack?.album, activeTrack?.language, activeTrack?.duration, activeTrack?.durationKnown, isPlaying, duration, activePlaybackEngine]);
 
   const handleReportIncorrectLyrics = async (reason = "other") => {
