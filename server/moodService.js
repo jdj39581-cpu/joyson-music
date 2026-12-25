@@ -1,6 +1,8 @@
 // server/moodService.js
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const axios = require('axios');
+const fs = require('fs');
+const path = require('path');
 require('dotenv').config();
 
 const apiKey = process.env.GEMINI_API_KEY;
@@ -1365,35 +1367,361 @@ async function searchLiveMusicCatalog(query, country = 'IN', limit = 40) {
   }
 }
 
-// YouTube Data API v3 caches & quota circuit breaker (saves 100-unit searches!)
-const YT_VIDEO_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const YT_SEARCH_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
-const YT_QUOTA_COOLDOWN_MS = 15 * 60 * 1000; // 15 min circuit breaker after quotaExceeded
-const MAX_YT_CACHE_ENTRIES = 500;
+// YouTube Data API v3 persistent cache & daily-vs-rate-limit circuit breaker (saves 100-unit searches!)
+const YT_VIDEO_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days for verified embeddable YouTube IDs
+const YT_SEARCH_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for search responses
+const YT_RATE_LIMIT_COOLDOWN_MS = 60 * 1000; // 60s short backoff for temporary 429 rate limits
+const YT_REJECTED_TTL_MS = 24 * 60 * 60 * 1000; // 24h memory block for broken/unembeddable IDs
+const MAX_YT_CACHE_ENTRIES = 1000;
+const MAX_YT_REJECTED_ENTRIES = 500;
+const YT_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
+
 const ytSearchCache = new Map();
 const inFlightVideoLookups = new Map();
 const inFlightSearchLookups = new Map();
-let youtubeQuotaCircuitUntil = 0;
+const rejectedVideoIds = new Map(); // videoId -> expiresAt
+let youtubeDailyQuotaUntil = 0; // Persisted until next midnight America/Los_Angeles (PT)
+let youtubeRateLimitUntil = 0;  // Short-lived temporary 429 cooldown
+let videoCacheLoaded = false;
+
+function getVideoCacheFilePath() {
+  if (process.env.YOUTUBE_CACHE_PATH && process.env.YOUTUBE_CACHE_PATH.trim()) {
+    return path.resolve(process.env.YOUTUBE_CACHE_PATH.trim());
+  }
+  const baseDir = process.env.DATA_DIR && process.env.DATA_DIR.trim()
+    ? path.resolve(process.env.DATA_DIR.trim())
+    : path.join(__dirname, 'data');
+  return path.join(baseDir, 'youtube_video_cache.json');
+}
+
+function shouldPersistVideoCache() {
+  if (process.env.YOUTUBE_CACHE_PATH && process.env.YOUTUBE_CACHE_PATH.trim()) return true;
+  return process.env.NODE_ENV !== 'test';
+}
+
+/**
+ * Compute exact next midnight in America/Los_Angeles (handles PST/PDT transitions cleanly).
+ * YouTube Data API v3 daily quota resets at 00:00 Pacific Time.
+ */
+function getNextPacificMidnightMs(nowMs = Date.now()) {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23'
+    });
+    const parts = {};
+    for (const p of fmt.formatToParts(new Date(nowMs))) {
+      parts[p.type] = p.value;
+    }
+    const y = Number(parts.year);
+    const m = Number(parts.month);
+    const d = Number(parts.day);
+    // Calculate UTC offset of America/Los_Angeles right now (negative in ms, e.g. -8h or -7h)
+    const ptAsUtc = Date.UTC(y, m - 1, d, Number(parts.hour), Number(parts.minute), Number(parts.second));
+    const offsetNowMs = ptAsUtc - nowMs;
+    // Target: tomorrow 00:00:00 PT expressed as UTC
+    let candidateUtc = Date.UTC(y, m - 1, d + 1, 0, 0, 0) - offsetNowMs;
+    // Re-check offset at candidateUtc to handle DST spring-forward / fall-back days
+    const cParts = {};
+    for (const p of fmt.formatToParts(new Date(candidateUtc))) {
+      cParts[p.type] = p.value;
+    }
+    if (Number(cParts.hour) !== 0 || Number(cParts.minute) !== 0) {
+      const cAsUtc = Date.UTC(Number(cParts.year), Number(cParts.month) - 1, Number(cParts.day), Number(cParts.hour), Number(cParts.minute), Number(cParts.second));
+      const offsetAtTargetMs = cAsUtc - candidateUtc;
+      candidateUtc = Date.UTC(y, m - 1, d + 1, 0, 0, 0) - offsetAtTargetMs;
+    }
+    // Add 30s safety buffer past exact midnight boundary
+    return Math.max(candidateUtc + 30 * 1000, nowMs + 60 * 1000);
+  } catch (e) {
+    // Fallback: 24h if Intl timezone data is unavailable
+    return nowMs + 24 * 60 * 60 * 1000;
+  }
+}
+
+function cleanVideoLookupTitle(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\(from\s+["']?[^)"']+["']?\)/gi, ' ')
+    .replace(/\[(official|lyric|lyrics|audio|video|hd|4k|full song|music video|visualizer|mv)[^\]]*\]/gi, ' ')
+    .replace(/\((official|lyric|lyrics|audio|video|hd|4k|full song|music video|visualizer|mv|feat\.|ft\.)[^)]*\)/gi, ' ')
+    .replace(/\s+-\s+(remaster(ed)?|radio edit|single version|album version|from\s+.*)$/gi, ' ')
+    .replace(/[^a-z0-9\s\u0900-\u0D7F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractPrimaryVideoArtist(artist) {
+  return String(artist || '')
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\/|\bx\b/i)[0]
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u0D7F]/g, '')
+    .trim();
+}
+
+function buildVideoCacheKey(title, artist = '') {
+  const cleanedTitle = cleanVideoLookupTitle(title);
+  let versionKey = '';
+  try {
+    const { extractVersionTags } = require('./lyricsService');
+    versionKey = [...extractVersionTags(title || '')].sort().join(',');
+  } catch (e) {}
+  const primaryArtist = extractPrimaryVideoArtist(artist);
+  return `${cleanedTitle}::${versionKey}::${primaryArtist}`;
+}
+
+function isVideoRejected(videoId) {
+  const exp = rejectedVideoIds.get(videoId);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    rejectedVideoIds.delete(videoId);
+    return false;
+  }
+  return true;
+}
+
+function markVideoRejected(videoId) {
+  if (!YT_ID_REGEX.test(String(videoId || ''))) return;
+  if (rejectedVideoIds.size >= MAX_YT_REJECTED_ENTRIES) {
+    const oldest = rejectedVideoIds.keys().next().value;
+    rejectedVideoIds.delete(oldest);
+  }
+  rejectedVideoIds.set(videoId, Date.now() + YT_REJECTED_TTL_MS);
+}
+
+function loadVideoCacheFromDisk() {
+  if (videoCacheLoaded) return;
+  videoCacheLoaded = true;
+  if (!shouldPersistVideoCache()) return;
+  const filePath = getVideoCacheFilePath();
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw || !raw.trim()) return;
+    const parsed = JSON.parse(raw);
+    const now = Date.now();
+    if (typeof parsed.dailyQuotaUntil === 'number' && parsed.dailyQuotaUntil > now) {
+      youtubeDailyQuotaUntil = parsed.dailyQuotaUntil;
+    }
+    if (Array.isArray(parsed.entries)) {
+      for (const entry of parsed.entries) {
+        if (!entry || typeof entry.key !== 'string' || !Array.isArray(entry.videoIds)) continue;
+        if (typeof entry.expiresAt !== 'number' || entry.expiresAt <= now) continue;
+        const cleanIds = [...new Set(entry.videoIds.filter(id => YT_ID_REGEX.test(String(id || ''))))].slice(0, 6);
+        if (cleanIds.length === 0) continue;
+        setBoundedMap(candidateVideoCache, entry.key, {
+          videoIds: cleanIds,
+          updatedAt: entry.updatedAt || now,
+          expiresAt: entry.expiresAt
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load YouTube video cache:', err.message);
+  }
+}
+
+function persistVideoCacheToDisk() {
+  if (!shouldPersistVideoCache()) return;
+  const filePath = getVideoCacheFilePath();
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const now = Date.now();
+    const entries = [];
+    for (const [key, val] of candidateVideoCache.entries()) {
+      if (!val || val.expiresAt <= now || !Array.isArray(val.videoIds) || val.videoIds.length === 0) continue;
+      entries.push({ key, videoIds: val.videoIds, updatedAt: val.updatedAt || now, expiresAt: val.expiresAt });
+    }
+    const payload = JSON.stringify({
+      version: 1,
+      savedAt: new Date(now).toISOString(),
+      dailyQuotaUntil: youtubeDailyQuotaUntil > now ? youtubeDailyQuotaUntil : 0,
+      entries: entries.slice(-MAX_YT_CACHE_ENTRIES)
+    }, null, 2);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, payload, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    console.warn('Could not persist YouTube video cache:', err.message);
+  }
+}
+
+function reloadVideoCacheFromDisk() {
+  candidateVideoCache.clear();
+  youtubeDailyQuotaUntil = 0;
+  videoCacheLoaded = false;
+  loadVideoCacheFromDisk();
+}
+
+function saveCachedVideoIds(title, artist, videoIds) {
+  loadVideoCacheFromDisk();
+  const cleanIds = [...new Set((videoIds || []).filter(id => YT_ID_REGEX.test(String(id || '')) && !isVideoRejected(id)))].slice(0, 4);
+  if (cleanIds.length === 0) return [];
+  const key = buildVideoCacheKey(title, artist);
+  if (!key || key.startsWith('::')) return [];
+  const now = Date.now();
+  setBoundedMap(candidateVideoCache, key, {
+    videoIds: cleanIds,
+    updatedAt: now,
+    expiresAt: now + YT_VIDEO_CACHE_TTL_MS
+  });
+  persistVideoCacheToDisk();
+  return cleanIds;
+}
+
+function getCachedVideoIdsSync(title, artist = '') {
+  loadVideoCacheFromDisk();
+  const now = Date.now();
+  const normKey = buildVideoCacheKey(title, artist);
+  const legacyKey = `${String(title || '').trim().toLowerCase()}::${String(artist || '').trim().toLowerCase()}`;
+  const entry = candidateVideoCache.get(normKey) || candidateVideoCache.get(legacyKey);
+  if (!entry) return [];
+  if (entry.expiresAt <= now) {
+    candidateVideoCache.delete(normKey);
+    candidateVideoCache.delete(legacyKey);
+    return [];
+  }
+  const filtered = (entry.videoIds || []).filter(id => YT_ID_REGEX.test(String(id || '')) && !isVideoRejected(id));
+  return filtered;
+}
+
+function invalidateCachedVideoId(title, artist = '', badVideoId = '') {
+  loadVideoCacheFromDisk();
+  const cleanBad = String(badVideoId || '').trim();
+  if (!YT_ID_REGEX.test(cleanBad)) {
+    return { evicted: false, remainingVideoIds: getCachedVideoIdsSync(title, artist) };
+  }
+  markVideoRejected(cleanBad);
+
+  const keysToCheck = new Set([
+    buildVideoCacheKey(title, artist),
+    `${String(title || '').trim().toLowerCase()}::${String(artist || '').trim().toLowerCase()}`
+  ]);
+  let evicted = false;
+  let remaining = [];
+
+  for (const key of keysToCheck) {
+    const entry = candidateVideoCache.get(key);
+    if (!entry || !Array.isArray(entry.videoIds)) continue;
+    const nextIds = entry.videoIds.filter(id => id !== cleanBad && !isVideoRejected(id));
+    if (nextIds.length !== entry.videoIds.length) {
+      evicted = true;
+      if (nextIds.length > 0) {
+        candidateVideoCache.set(key, { ...entry, videoIds: nextIds, updatedAt: Date.now() });
+        remaining = nextIds;
+      } else {
+        candidateVideoCache.delete(key);
+        remaining = [];
+      }
+    } else if (remaining.length === 0) {
+      remaining = nextIds;
+    }
+  }
+
+  if (evicted) {
+    persistVideoCacheToDisk();
+  }
+  return { evicted, remainingVideoIds: remaining };
+}
+
+function classifyYouTubeApiError(err) {
+  const status = err?.response?.status;
+  const apiErr = err?.response?.data?.error;
+  const reasons = (apiErr?.errors || []).map(e => String(e.reason || '').toLowerCase());
+  const lowerMsg = String(apiErr?.message || err?.message || '').toLowerCase();
+
+  const isDailyQuota =
+    reasons.some(r => r.includes('quotaexceeded') || r.includes('dailylimitexceeded')) ||
+    (lowerMsg.includes('exceeded') && lowerMsg.includes('quota'));
+
+  if (isDailyQuota) return 'daily_quota';
+
+  const isRateLimit =
+    status === 429 ||
+    reasons.some(r => r.includes('ratelimitexceeded') || r.includes('userratelimitexceeded'));
+
+  if (isRateLimit) return 'rate_limit';
+
+  return 'other';
+}
+
+function recordYouTubeCircuitTrip(kind) {
+  const now = Date.now();
+  if (kind === 'daily_quota') {
+    youtubeDailyQuotaUntil = getNextPacificMidnightMs(now);
+    persistVideoCacheToDisk();
+    return 'daily_quota';
+  }
+  if (kind === 'rate_limit') {
+    youtubeRateLimitUntil = Math.max(youtubeRateLimitUntil, now + YT_RATE_LIMIT_COOLDOWN_MS);
+    return 'rate_limit';
+  }
+  return null;
+}
+
+function formatResetDuration(ms) {
+  const totalSec = Math.max(1, Math.ceil(ms / 1000));
+  if (totalSec < 120) return `${totalSec}s`;
+  const totalMins = Math.ceil(totalSec / 60);
+  if (totalMins < 90) return `${totalMins}m`;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
 
 function getYouTubeQuotaStatus() {
+  loadVideoCacheFromDisk();
   const now = Date.now();
-  const quotaExceeded = youtubeQuotaCircuitUntil > now;
+  const dailyQuotaExceeded = youtubeDailyQuotaUntil > now;
+  const rateLimited = youtubeRateLimitUntil > now;
+  const effectiveUntil = Math.max(dailyQuotaExceeded ? youtubeDailyQuotaUntil : 0, rateLimited ? youtubeRateLimitUntil : 0);
+  const quotaExceeded = dailyQuotaExceeded || rateLimited;
   return {
     quotaExceeded,
-    retryAfterSeconds: quotaExceeded ? Math.ceil((youtubeQuotaCircuitUntil - now) / 1000) : 0
+    dailyQuotaExceeded,
+    rateLimited,
+    reason: dailyQuotaExceeded ? 'YOUTUBE_QUOTA_EXCEEDED' : (rateLimited ? 'YOUTUBE_RATE_LIMITED' : null),
+    resetAt: effectiveUntil > 0 ? new Date(effectiveUntil).toISOString() : null,
+    retryAfterSeconds: effectiveUntil > now ? Math.ceil((effectiveUntil - now) / 1000) : 0,
+    cachedTracksCount: candidateVideoCache.size
   };
 }
 
 function resetYouTubeQuotaCircuit() {
-  youtubeQuotaCircuitUntil = 0;
+  loadVideoCacheFromDisk();
+  youtubeDailyQuotaUntil = 0;
+  youtubeRateLimitUntil = 0;
+  persistVideoCacheToDisk();
 }
 
-function clearVideoCache() {
+function clearVideoCache({ removeDiskFile = false } = {}) {
   candidateVideoCache.clear();
   ytSearchCache.clear();
   inFlightVideoLookups.clear();
   inFlightSearchLookups.clear();
-  youtubeQuotaCircuitUntil = 0;
+  rejectedVideoIds.clear();
+  youtubeDailyQuotaUntil = 0;
+  youtubeRateLimitUntil = 0;
+  videoCacheLoaded = true;
+  if (removeDiskFile) {
+    try {
+      const fp = getVideoCacheFilePath();
+      if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    } catch (e) {}
+  }
+}
+
+function isYouTubeCircuitOpen() {
+  loadVideoCacheFromDisk();
+  const now = Date.now();
+  return youtubeDailyQuotaUntil > now || youtubeRateLimitUntil > now;
 }
 
 function parseIsoDurationToSeconds(iso) {
@@ -1417,8 +1745,8 @@ function setBoundedMap(map, key, val) {
  * Verify resolved YouTube videos are embeddable and playable via official videos.list (1 quota unit per batch)
  */
 async function verifyEmbeddableYouTubeVideos(videoIds, apiKey) {
-  const cleanIds = [...new Set((videoIds || []).filter(Boolean))].slice(0, 10);
-  if (cleanIds.length === 0 || !apiKey || youtubeQuotaCircuitUntil > Date.now()) {
+  const cleanIds = [...new Set((videoIds || []).filter(id => YT_ID_REGEX.test(String(id || '')) && !isVideoRejected(id)))].slice(0, 10);
+  if (cleanIds.length === 0 || !apiKey || isYouTubeCircuitOpen()) {
     return cleanIds;
   }
   try {
@@ -1444,12 +1772,7 @@ async function verifyEmbeddableYouTubeVideos(videoIds, apiKey) {
       .map(it => it.id);
     return verified.length > 0 ? verified : [];
   } catch (err) {
-    const status = err.response?.status;
-    const apiErr = err.response?.data?.error;
-    const reasons = (apiErr?.errors || []).map(e => String(e.reason || '').toLowerCase());
-    if (status === 429 || reasons.some(r => r.includes('quota') || r.includes('limitexceeded'))) {
-      youtubeQuotaCircuitUntil = Date.now() + YT_QUOTA_COOLDOWN_MS;
-    }
+    recordYouTubeCircuitTrip(classifyYouTubeApiError(err));
     return cleanIds;
   }
 }
@@ -1487,13 +1810,30 @@ async function callYouTubeDataApiSearch(query, maxResults = 5) {
   if (cached) ytSearchCache.delete(cacheKey);
 
   // Circuit breaker: NEVER repeatedly call an exhausted YouTube API!
-  if (youtubeQuotaCircuitUntil > Date.now()) {
-    const mins = Math.max(1, Math.ceil((youtubeQuotaCircuitUntil - Date.now()) / 60000));
+  const quotaStatus = getYouTubeQuotaStatus();
+  if (quotaStatus.dailyQuotaExceeded) {
     return {
       available: false,
       reason: 'YOUTUBE_QUOTA_EXCEEDED',
       quotaExceeded: true,
-      message: `YouTube Data API quota exceeded (paused ~${mins}m). Paste a YouTube video URL to play in full, or use preview audio.`,
+      dailyQuotaExceeded: true,
+      rateLimited: false,
+      resetAt: quotaStatus.resetAt,
+      retryAfterSeconds: quotaStatus.retryAfterSeconds,
+      message: `YouTube Data API daily quota exceeded until midnight PT (~${formatResetDuration(quotaStatus.retryAfterSeconds * 1000)}). Cached songs continue playing in full.`,
+      items: []
+    };
+  }
+  if (quotaStatus.rateLimited) {
+    return {
+      available: false,
+      reason: 'YOUTUBE_RATE_LIMITED',
+      quotaExceeded: true,
+      dailyQuotaExceeded: false,
+      rateLimited: true,
+      resetAt: quotaStatus.resetAt,
+      retryAfterSeconds: quotaStatus.retryAfterSeconds,
+      message: `YouTube Data API is temporarily rate-limited (retrying in ~${formatResetDuration(quotaStatus.retryAfterSeconds * 1000)}).`,
       items: []
     };
   }
@@ -1532,22 +1872,35 @@ async function callYouTubeDataApiSearch(query, maxResults = 5) {
         items
       };
     } catch (err) {
-      const status = err.response?.status;
       const apiErr = err.response?.data?.error;
-      const reasons = (apiErr?.errors || []).map(e => String(e.reason || '').toLowerCase());
-      const lowerMsg = String(apiErr?.message || err.message || '').toLowerCase();
+      const tripKind = recordYouTubeCircuitTrip(classifyYouTubeApiError(err));
 
-      if (
-        status === 429 ||
-        reasons.some(r => r.includes('quota') || r.includes('limitexceeded') || r.includes('ratelimit')) ||
-        lowerMsg.includes('quota')
-      ) {
-        youtubeQuotaCircuitUntil = Date.now() + YT_QUOTA_COOLDOWN_MS;
+      if (tripKind === 'daily_quota') {
+        const qs = getYouTubeQuotaStatus();
         return {
           available: false,
           reason: 'YOUTUBE_QUOTA_EXCEEDED',
           quotaExceeded: true,
-          message: 'YouTube Data API quota exceeded. Paste a YouTube video URL to play in full, or use available preview audio.',
+          dailyQuotaExceeded: true,
+          rateLimited: false,
+          resetAt: qs.resetAt,
+          retryAfterSeconds: qs.retryAfterSeconds,
+          message: `YouTube Data API daily quota exceeded until midnight PT (~${formatResetDuration(qs.retryAfterSeconds * 1000)}). Cached songs continue playing in full.`,
+          items: []
+        };
+      }
+
+      if (tripKind === 'rate_limit') {
+        const qs = getYouTubeQuotaStatus();
+        return {
+          available: false,
+          reason: 'YOUTUBE_RATE_LIMITED',
+          quotaExceeded: true,
+          dailyQuotaExceeded: false,
+          rateLimited: true,
+          resetAt: qs.resetAt,
+          retryAfterSeconds: qs.retryAfterSeconds,
+          message: `YouTube Data API is temporarily rate-limited (retrying in ~${formatResetDuration(qs.retryAfterSeconds * 1000)}).`,
           items: []
         };
       }
@@ -1605,6 +1958,9 @@ async function searchYouTubeMusicCatalog(query, limit = 15) {
       snippet.thumbnails?.medium?.url ||
       `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
+    // Persist official YouTube API result for future instant reuse without burning quota
+    saveCachedVideoIds(cleanTitle, artist, [videoId]);
+
     return {
       title: cleanTitle,
       artist,
@@ -1656,7 +2012,7 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
 
   const itunesIn = itunesInRes.status === 'fulfilled' ? itunesInRes.value : [];
   const itunesUs = itunesUsRes.status === 'fulfilled' ? itunesUsRes.value : [];
-  const ytTracks = (itunesIn.length === 0 && itunesUs.length === 0 && youtubeQuotaCircuitUntil <= Date.now())
+  const ytTracks = (itunesIn.length === 0 && itunesUs.length === 0 && !isYouTubeCircuitOpen())
     ? await searchYouTubeMusicCatalog(query, 10)
     : [];
 
@@ -1689,7 +2045,22 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
   });
 
   // Combine: Local Curated -> Studio (Apple Music) -> YouTube Worldwide (remixes, live, covers)
-  const allTracks = [...localMatches, ...mergedStudio, ...ytTracks];
+  // Hydrate every track with any valid cached YouTube video IDs so search works offline from quota!
+  const allTracks = [...localMatches, ...mergedStudio, ...ytTracks].map(track => {
+    if (track.youtubeVideoId && Array.isArray(track.candidateVideoIds) && track.candidateVideoIds.length > 0) {
+      return track;
+    }
+    const cachedIds = getCachedVideoIdsSync(track.title, track.artist);
+    if (cachedIds.length > 0) {
+      return {
+        ...track,
+        youtubeVideoId: cachedIds[0],
+        candidateVideoIds: cachedIds,
+        youtubeUrl: `https://www.youtube.com/watch?v=${cachedIds[0]}`
+      };
+    }
+    return track;
+  });
   const unique = deduplicateTracks(allTracks);
 
   return unique.slice(0, limit);
@@ -1703,25 +2074,25 @@ async function searchUniversalMusicCatalog(query, limit = 50) {
 async function getCandidateVideoIds(title, artist = '') {
   const cleanTitle = (title || '').trim();
   const cleanArtist = (artist || '').trim();
-  const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
+  const cacheKey = buildVideoCacheKey(cleanTitle, cleanArtist);
 
   // ALWAYS preserve & serve valid cached video IDs even when quota circuit breaker is open!
-  const cachedEntry = candidateVideoCache.get(cacheKey);
-  if (cachedEntry && cachedEntry.expiresAt > Date.now() && Array.isArray(cachedEntry.videoIds) && cachedEntry.videoIds.length > 0) {
+  const cachedIds = getCachedVideoIdsSync(cleanTitle, cleanArtist);
+  if (cachedIds.length > 0) {
     return {
-      videoIds: cachedEntry.videoIds,
-      videoId: cachedEntry.videoIds[0],
+      videoIds: cachedIds,
+      videoId: cachedIds[0],
       available: true,
       cached: true,
+      quotaExceeded: false,
+      dailyQuotaExceeded: false,
+      rateLimited: false,
       reason: null,
       message: null
     };
   }
-  if (cachedEntry && cachedEntry.expiresAt <= Date.now()) {
-    candidateVideoCache.delete(cacheKey);
-  }
 
-  // Deduplicate simultaneous searches for the same track
+  // Deduplicate simultaneous searches for the same normalized track identity
   if (inFlightVideoLookups.has(cacheKey)) {
     return inFlightVideoLookups.get(cacheKey);
   }
@@ -1737,28 +2108,33 @@ async function getCandidateVideoIds(title, artist = '') {
         videoId: null,
         available: false,
         quotaExceeded: Boolean(apiResult.quotaExceeded),
+        dailyQuotaExceeded: Boolean(apiResult.dailyQuotaExceeded),
+        rateLimited: Boolean(apiResult.rateLimited),
+        resetAt: apiResult.resetAt || null,
+        retryAfterSeconds: apiResult.retryAfterSeconds || 0,
         reason: apiResult.reason,
         message: apiResult.message
       };
     }
 
-    const rawIds = apiResult.items.map(it => it.id.videoId).filter(Boolean).slice(0, 5);
+    const rawIds = apiResult.items
+      .map(it => it.id.videoId)
+      .filter(id => id && !isVideoRejected(id))
+      .slice(0, 5);
     const apiKey = process.env.YOUTUBE_API_KEY?.trim();
-    const ids = await verifyEmbeddableYouTubeVideos(rawIds, apiKey);
-
-    if (ids.length > 0) {
-      setBoundedMap(candidateVideoCache, cacheKey, {
-        videoIds: ids.slice(0, 4),
-        expiresAt: Date.now() + YT_VIDEO_CACHE_TTL_MS
-      });
-    }
+    const verifiedIds = await verifyEmbeddableYouTubeVideos(rawIds, apiKey);
+    const savedIds = verifiedIds.length > 0 ? saveCachedVideoIds(cleanTitle, cleanArtist, verifiedIds) : [];
 
     return {
-      videoIds: ids.slice(0, 4),
-      videoId: ids[0] || null,
-      available: ids.length > 0,
-      reason: ids.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
-      message: ids.length > 0 ? null : 'No playable embeddable YouTube videos were found for this track.'
+      videoIds: savedIds,
+      videoId: savedIds[0] || null,
+      available: savedIds.length > 0,
+      cached: false,
+      quotaExceeded: false,
+      dailyQuotaExceeded: false,
+      rateLimited: false,
+      reason: savedIds.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
+      message: savedIds.length > 0 ? null : 'No playable embeddable YouTube videos were found for this track.'
     };
   })();
 
@@ -1865,6 +2241,11 @@ function enrichTracksFast(tracks, defaultLanguage = null) {
       (typeof t.duration === 'string' && /^\d{1,2}:\d{2}$/.test(t.duration.trim()))
     );
 
+    const cachedVideoIds = (t.youtubeVideoId || (Array.isArray(t.candidateVideoIds) && t.candidateVideoIds.length > 0))
+      ? (Array.isArray(t.candidateVideoIds) && t.candidateVideoIds.length > 0 ? t.candidateVideoIds : [t.youtubeVideoId])
+      : getCachedVideoIdsSync(songTitle, songArtist);
+    const resolvedVideoId = t.youtubeVideoId || cachedVideoIds[0] || null;
+
     return {
       title: songTitle,
       artist: songArtist,
@@ -1877,13 +2258,13 @@ function enrichTracksFast(tracks, defaultLanguage = null) {
       popularity: popScore,
       streamCount: streams,
       reason: t.reason || 'Popular Blockbuster DJ Hit',
-      artworkUrl: t.artworkUrl || (t.youtubeVideoId ? `https://i.ytimg.com/vi/${t.youtubeVideoId}/hqdefault.jpg` : 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600&auto=format&fit=crop&q=80'),
+      artworkUrl: t.artworkUrl || (resolvedVideoId ? `https://i.ytimg.com/vi/${resolvedVideoId}/hqdefault.jpg` : 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600&auto=format&fit=crop&q=80'),
       previewUrl: t.previewUrl || null,
-      youtubeVideoId: t.youtubeVideoId || null,
-      candidateVideoIds: t.candidateVideoIds || [],
+      youtubeVideoId: resolvedVideoId,
+      candidateVideoIds: cachedVideoIds,
       spotifyUrl: t.spotifyUrl || `https://open.spotify.com/search/${encodeURIComponent(songTitle + ' ' + songArtist)}`,
-      youtubeUrl: t.youtubeVideoId 
-        ? `https://www.youtube.com/watch?v=${t.youtubeVideoId}` 
+      youtubeUrl: resolvedVideoId
+        ? `https://www.youtube.com/watch?v=${resolvedVideoId}`
         : `https://www.youtube.com/results?search_query=${ytQuery}`,
       appleMusicUrl: t.appleMusicUrl || null,
     };
@@ -2105,9 +2486,14 @@ module.exports = {
   getMoreTracks,
   fetchRealTrackAudio,
   getCandidateVideoIds,
+  getCachedVideoIdsSync,
+  invalidateCachedVideoId,
+  buildVideoCacheKey,
+  getNextPacificMidnightMs,
   getYouTubeQuotaStatus,
   resetYouTubeQuotaCircuit,
   clearVideoCache,
+  reloadVideoCacheFromDisk,
   fetchTrackLyrics,
   searchLiveMusicCatalog,
   searchYouTubeMusicCatalog,

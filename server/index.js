@@ -13,6 +13,7 @@ const {
   analyzeMoodAndRecommend,
   getMoreTracks,
   getCandidateVideoIds,
+  invalidateCachedVideoId,
   getYouTubeQuotaStatus,
   fetchRealTrackAudio,
   fetchTrackLyrics,
@@ -611,14 +612,23 @@ app.get('/api/youtube/config', (req, res) => {
     enabled,
     provider: 'youtube_data_api_v3',
     quotaExceeded: quota.quotaExceeded,
+    dailyQuotaExceeded: quota.dailyQuotaExceeded,
+    rateLimited: quota.rateLimited,
+    reason: quota.reason,
+    resetAt: quota.resetAt,
     retryAfterSeconds: quota.retryAfterSeconds,
+    cachedTracksCount: quota.cachedTracksCount,
     message: !enabled
       ? 'YOUTUBE_API_KEY is not configured. Paste a YouTube URL or use available preview audio.'
-      : quota.quotaExceeded
-        ? 'YouTube Data API quota exceeded. Cached videos remain playable and you can paste a YouTube URL.'
-        : 'Official YouTube Data API v3 search enabled.'
+      : quota.dailyQuotaExceeded
+        ? 'YouTube Data API daily quota exceeded until midnight Pacific Time. Cached songs continue playing in full.'
+        : quota.rateLimited
+          ? 'YouTube Data API is temporarily rate-limited. Retrying automatically shortly.'
+          : 'Official YouTube Data API v3 search enabled.'
   });
 });
+
+app.use('/api/candidate-videos', createRateLimiter({ windowMs: 60 * 1000, max: 90 }));
 
 app.get('/api/candidate-videos', async (req, res) => {
   const { title, artist } = req.query;
@@ -632,6 +642,8 @@ app.get('/api/candidate-videos', async (req, res) => {
         videoId: result[0] || null,
         available: result.length > 0,
         quotaExceeded: false,
+        dailyQuotaExceeded: false,
+        rateLimited: false,
         reason: result.length > 0 ? null : 'NO_EMBEDDABLE_RESULTS',
         message: null
       });
@@ -642,6 +654,10 @@ app.get('/api/candidate-videos', async (req, res) => {
       available: Boolean(result.available),
       cached: Boolean(result.cached),
       quotaExceeded: Boolean(result.quotaExceeded),
+      dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      rateLimited: Boolean(result.rateLimited),
+      resetAt: result.resetAt || null,
+      retryAfterSeconds: result.retryAfterSeconds || 0,
       reason: result.reason || null,
       message: result.message || null
     });
@@ -652,10 +668,31 @@ app.get('/api/candidate-videos', async (req, res) => {
       videoId: null,
       available: false,
       quotaExceeded: false,
+      dailyQuotaExceeded: false,
+      rateLimited: false,
       reason: 'YOUTUBE_API_ERROR',
       message: 'YouTube Data API search failed.'
     });
   }
+});
+
+// Evict a cached YouTube video ID when the official IFrame player reports it deleted/private/unembeddable
+app.post('/api/candidate-videos/invalidate', createRateLimiter({ windowMs: 60 * 1000, max: 30 }), (req, res) => {
+  const { title, artist, videoId } = req.body || {};
+  const cleanTitle = safeStr(title, 200);
+  const cleanArtist = safeStr(artist, 200) || '';
+  const cleanId = safeStr(videoId, 20) || '';
+
+  if (!cleanTitle || !/^[a-zA-Z0-9_-]{11}$/.test(cleanId)) {
+    return res.status(400).json({ error: 'Valid track title and 11-character YouTube videoId are required.' });
+  }
+
+  const outcome = invalidateCachedVideoId(cleanTitle, cleanArtist, cleanId);
+  res.json({
+    success: true,
+    evicted: outcome.evicted,
+    remainingVideoIds: outcome.remainingVideoIds
+  });
 });
 
 // ============================================================================

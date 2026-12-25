@@ -7,11 +7,18 @@ const path = require('node:path');
 
 process.env.NODE_ENV = 'test';
 
+const os = require('node:os');
 const {
   getCandidateVideoIds,
+  getCachedVideoIdsSync,
+  invalidateCachedVideoId,
+  buildVideoCacheKey,
+  getNextPacificMidnightMs,
   getYouTubeQuotaStatus,
   resetYouTubeQuotaCircuit,
-  clearVideoCache
+  clearVideoCache,
+  reloadVideoCacheFromDisk,
+  analyzeMoodAndRecommend
 } = require('../moodService');
 const { getSynchronizedLyrics, clearLyricsCache } = require('../lyricsService');
 const app = require('../index');
@@ -196,4 +203,184 @@ test('Playback reliability: YouTube cache, dedup, embeddability check, quota cir
   assert.ok(playerSrc.includes('Full-length YouTube playback'));
   assert.ok(theaterSrc.includes('onSelectLyricsLanguage'));
   assert.ok(theaterSrc.includes('Language: {selectedLyricsLanguage}'));
+});
+
+test('Permanent playback reliability: daily PT quota reset vs 429, persistent disk cache, normalized keys, playlist hydration & invalidation', async (t) => {
+  const origAdapter = axios.defaults.adapter;
+  const resolvedOrigAdapter = typeof origAdapter === 'function' ? origAdapter : axios.getAdapter(origAdapter);
+  const origYtKey = process.env.YOUTUBE_API_KEY;
+  const origCachePath = process.env.YOUTUBE_CACHE_PATH;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurabeat-yt-cache-'));
+  const tmpCacheFile = path.join(tmpDir, 'youtube_video_cache.json');
+  process.env.YOUTUBE_API_KEY = 'test_yt_persistent_key';
+  process.env.YOUTUBE_CACHE_PATH = tmpCacheFile;
+  clearVideoCache({ removeDiskFile: true });
+
+  let apiSearchMode = 'ok';
+  let searchCalls = 0;
+
+  axios.defaults.adapter = async (config) => {
+    const url = String(config.url || '');
+    if (url.startsWith('https://www.googleapis.com/youtube/v3/search')) {
+      searchCalls++;
+      if (apiSearchMode === 'rate_limit') {
+        const err = new Error('Too Many Requests');
+        err.response = {
+          status: 429,
+          data: { error: { code: 429, message: 'Rate limit exceeded', errors: [{ reason: 'rateLimitExceeded' }] } }
+        };
+        throw err;
+      }
+      if (apiSearchMode === 'daily_quota') {
+        const err = new Error('Daily quota exceeded');
+        err.response = {
+          status: 403,
+          data: { error: { code: 403, message: 'The request cannot be completed because you have exceeded your quota.', errors: [{ reason: 'quotaExceeded' }] } }
+        };
+        throw err;
+      }
+      return {
+        data: {
+          items: [
+            { id: { videoId: 'goodVideo01' }, snippet: { title: 'Kar Gayi Chull Official Video' } },
+            { id: { videoId: 'backupVid02' }, snippet: { title: 'Kar Gayi Chull Audio' } }
+          ]
+        },
+        status: 200, statusText: 'OK', headers: {}, config
+      };
+    }
+    if (url.startsWith('https://www.googleapis.com/youtube/v3/videos')) {
+      return {
+        data: {
+          items: [
+            { id: 'goodVideo01', status: { embeddable: true, uploadStatus: 'processed' }, contentDetails: { duration: 'PT3M08S' } },
+            { id: 'backupVid02', status: { embeddable: true, uploadStatus: 'processed' }, contentDetails: { duration: 'PT3M09S' } }
+          ]
+        },
+        status: 200, statusText: 'OK', headers: {}, config
+      };
+    }
+    return resolvedOrigAdapter(config);
+  };
+
+  const server = http.createServer(app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  t.after(async () => {
+    axios.defaults.adapter = origAdapter;
+    if (origYtKey === undefined) delete process.env.YOUTUBE_API_KEY;
+    else process.env.YOUTUBE_API_KEY = origYtKey;
+    clearVideoCache({ removeDiskFile: true });
+    if (origCachePath === undefined) delete process.env.YOUTUBE_CACHE_PATH;
+    else process.env.YOUTUBE_CACHE_PATH = origCachePath;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  // 1. Pacific Time midnight helper always returns a valid future timestamp within ~25h
+  const now = Date.now();
+  const nextMidnight = getNextPacificMidnightMs(now);
+  assert.ok(nextMidnight > now + 30 * 1000, 'Next PT midnight must be in the future');
+  assert.ok(nextMidnight <= now + 26 * 60 * 60 * 1000, 'Next PT midnight must be within 26 hours (DST safe)');
+
+  // 2. Normalized cache key groups artist-list & official-tag variations, separates remixes
+  assert.equal(
+    buildVideoCacheKey('Kar Gayi Chull (Official Video)', 'Badshah, Neha Kakkar, Fazilpuria'),
+    buildVideoCacheKey('Kar Gayi Chull', 'Badshah')
+  );
+  assert.notEqual(
+    buildVideoCacheKey('Kar Gayi Chull', 'Badshah'),
+    buildVideoCacheKey('Kar Gayi Chull (Remix)', 'Badshah')
+  );
+
+  // 3. Resolve once -> writes persistent JSON cache file
+  const first = await getCandidateVideoIds('Kar Gayi Chull', 'Badshah, Neha Kakkar, Fazilpuria');
+  assert.equal(first.available, true);
+  assert.deepEqual(first.videoIds, ['goodVideo01', 'backupVid02']);
+  assert.equal(fs.existsSync(tmpCacheFile), true, 'Persistent cache file must be written');
+
+  // 4. Temporary 429 rateLimitExceeded uses short cooldown (~60s), NOT daily midnight PT
+  apiSearchMode = 'rate_limit';
+  const rlRes = await getCandidateVideoIds('Rate Limited Track', 'Some Artist');
+  assert.equal(rlRes.available, false);
+  assert.equal(rlRes.reason, 'YOUTUBE_RATE_LIMITED');
+  assert.equal(rlRes.rateLimited, true);
+  assert.equal(rlRes.dailyQuotaExceeded, false);
+  assert.ok(rlRes.retryAfterSeconds > 0 && rlRes.retryAfterSeconds <= 120, '429 cooldown must be short (~60s)');
+  resetYouTubeQuotaCircuit();
+
+  // 5. Daily quotaExceeded stays open until next midnight PT & persists across simulated restart
+  apiSearchMode = 'daily_quota';
+  const dqRes = await getCandidateVideoIds('Daily Quota Track', 'Another Artist');
+  assert.equal(dqRes.available, false);
+  assert.equal(dqRes.reason, 'YOUTUBE_QUOTA_EXCEEDED');
+  assert.equal(dqRes.dailyQuotaExceeded, true);
+  assert.equal(dqRes.rateLimited, false);
+  assert.ok(dqRes.resetAt, 'Must include ISO resetAt timestamp');
+  const expectedPtDelta = Math.abs(new Date(dqRes.resetAt).getTime() - getNextPacificMidnightMs(Date.now()));
+  assert.ok(expectedPtDelta < 5000, 'Daily quota circuit must wait until next midnight PT (not 15m)');
+
+  // Simulate full server restart by clearing memory and reloading from disk
+  reloadVideoCacheFromDisk();
+  const statusAfterRestart = getYouTubeQuotaStatus();
+  assert.equal(statusAfterRestart.dailyQuotaExceeded, true, 'Daily quota circuit must survive restart');
+  assert.deepEqual(
+    getCachedVideoIdsSync('Kar Gayi Chull', 'Badshah'),
+    ['goodVideo01', 'backupVid02'],
+    'Cached track-to-video mapping must survive restart and match primary artist variation'
+  );
+
+  // 6. Playlist recommendations hydrate cached YouTube IDs directly even while daily quota is open
+  const callsBeforePlaylist = searchCalls;
+  const hindiMix = await analyzeMoodAndRecommend('hindi');
+  const karGayi = hindiMix.tracks.find(tr => tr.title === 'Kar Gayi Chull');
+  assert.ok(karGayi, 'Curated Hindi playlist should include Kar Gayi Chull');
+  assert.equal(karGayi.youtubeVideoId, 'goodVideo01');
+  assert.deepEqual(karGayi.candidateVideoIds, ['goodVideo01', 'backupVid02']);
+  assert.equal(searchCalls, callsBeforePlaylist, 'Playlist hydration must make 0 YouTube API calls');
+
+  // 7. POST /api/candidate-videos/invalidate validates ID and rotates/evicts broken video
+  const badReq = await fetch(`${baseUrl}/api/candidate-videos/invalidate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Kar Gayi Chull', artist: 'Badshah', videoId: 'not-valid' })
+  });
+  assert.equal(badReq.status, 400);
+
+  const invRes = await fetch(`${baseUrl}/api/candidate-videos/invalidate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Kar Gayi Chull', artist: 'Badshah', videoId: 'goodVideo01' })
+  });
+  assert.equal(invRes.status, 200);
+  const invJson = await invRes.json();
+  assert.equal(invJson.evicted, true);
+  assert.deepEqual(invJson.remainingVideoIds, ['backupVid02']);
+
+  // Eviction survives restart too!
+  reloadVideoCacheFromDisk();
+  assert.deepEqual(getCachedVideoIdsSync('Kar Gayi Chull', 'Badshah'), ['backupVid02']);
+
+  // Invalidating the last remaining candidate deletes the entry cleanly
+  const inv2 = invalidateCachedVideoId('Kar Gayi Chull', 'Badshah', 'backupVid02');
+  assert.equal(inv2.evicted, true);
+  assert.deepEqual(inv2.remainingVideoIds, []);
+  assert.deepEqual(getCachedVideoIdsSync('Kar Gayi Chull', 'Badshah'), []);
+
+  // 8. /api/youtube/config exposes dailyQuotaExceeded & resetAt accurately
+  const cfgRes = await fetch(`${baseUrl}/api/youtube/config`);
+  const cfgJson = await cfgRes.json();
+  assert.equal(cfgJson.dailyQuotaExceeded, true);
+  assert.equal(cfgJson.rateLimited, false);
+  assert.ok(cfgJson.resetAt);
+
+  // 9. Player.jsx rotates candidates, invalidates broken IDs, handles init race & removes fake 3:30 fallback
+  const playerSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/components/Player.jsx'), 'utf8');
+  assert.ok(playerSrc.includes('/api/candidate-videos/invalidate'));
+  assert.ok(playerSrc.includes('Trying alternate official YouTube video...'));
+  assert.ok(playerSrc.includes('pendingYtLoadRef'));
+  assert.ok(playerSrc.includes('activePlaybackEngine === "youtube" && /quota/i.test(playbackStatusMessage)'));
+  assert.ok(!playerSrc.includes('{track.duration || "3:30"}'));
 });
