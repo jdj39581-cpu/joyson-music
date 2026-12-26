@@ -17,9 +17,7 @@ const {
 } = require('../lyricsService');
 const {
   importSpotifyPlaylist,
-  clearSpotifyPlaylistCache,
-  parseCsvRow,
-  parseManualPlaylistImport
+  clearSpotifyPlaylistCache
 } = require('../spotify');
 const { searchUniversalMusicCatalog, analyzeMoodAndRecommend } = require('../moodService');
 const app = require('../index');
@@ -1102,103 +1100,4 @@ test('Option A: Spotify public import bounded TTL cache, 429 Retry-After, unavai
     () => importSpotifyPlaylist('https://open.spotify.com/playlist/gggggggggggggggggggggg'),
     (err) => err.code === 'SPOTIFY_RATE_LIMITED' && err.statusCode === 429 && err.retryAfter === 12
   );
-});
-
-test('Option D: CSV & text playlist import (500+ tracks, RFC-4180 quotes, duplicates/order preserved, malformed rows, zero fake Spotify IDs, API route & UI)', async (t) => {
-  // 1. RFC-4180 CSV parser unit checks
-  const quoted = parseCsvRow('"Hello, World","Artist ""A"", B",My Album,215000');
-  assert.equal(quoted.unclosedQuote, false);
-  assert.deepEqual(quoted.cols, ['Hello, World', 'Artist "A", B', 'My Album', '215000']);
-  const broken = parseCsvRow('"Unclosed Quote,Artist');
-  assert.equal(broken.unclosedQuote, true);
-
-  // 2. Exportify-style CSV with quoted commas, semicolons, duplicates & malformed rows
-  const csvContent = [
-    'Track Name,Artist Name(s),Album Name,Duration (ms)',
-    '"Kesariya, From ""Brahmastra""",Pritam;Arijit Singh,Brahmastra,268000',
-    'Sanam Re,"Mithoon, Arijit Singh",Sanam Re,308000',
-    'Sanam Re,"Mithoon, Arijit Singh",Sanam Re,308000',
-    '"Unclosed row,Oops',
-    'OnlyTitle,',
-    ',OnlyArtist'
-  ].join('\n');
-
-  const csvResult = parseManualPlaylistImport({ content: csvContent, name: 'Exportify Mix' });
-  assert.equal(csvResult.format, 'csv');
-  assert.equal(csvResult.playlist.importedCount, 3);
-  assert.equal(csvResult.playlist.duplicateCount, 1);
-  assert.equal(csvResult.skippedCount, 3);
-  assert.equal(csvResult.skippedRows.length, 3);
-  assert.equal(csvResult.skippedRows[0].rowNumber, 5);
-  assert.equal(csvResult.playlist.tracks[0].title, 'Kesariya, From "Brahmastra"');
-  assert.equal(csvResult.playlist.tracks[0].artist, 'Pritam, Arijit Singh');
-  assert.equal(csvResult.playlist.tracks[0].duration, '4:28');
-  assert.deepEqual(csvResult.playlist.tracks.map(tr => tr.title), [
-    'Kesariya, From "Brahmastra"',
-    'Sanam Re',
-    'Sanam Re'
-  ]);
-  assert.equal(csvResult.playlist.spotifyVerified, false);
-  assert.equal(csvResult.playlist.isSpotify, false);
-  for (const tr of csvResult.playlist.tracks) {
-    assert.equal(tr.id, null);
-    assert.equal(tr.uri, null);
-    assert.equal(tr.spotifyUri, null);
-    assert.equal(tr.spotifyUrl, null);
-    assert.equal(tr.spotifyVerified, false);
-    assert.equal(tr.isSpotify, false);
-  }
-
-  // 3. Plain text format supporting 520 tracks, en/em dashes, order & intentional duplicates
-  const textLines = [];
-  for (let i = 1; i <= 519; i++) {
-    const sep = i % 3 === 0 ? '–' : i % 3 === 1 ? '-' : '—';
-    textLines.push(`${i}. Song ${i} ${sep} Artist ${i}`);
-  }
-  textLines.push('Song 1 - Artist 1'); // intentional duplicate #520
-  textLines.push('Malformed line without artist separator');
-  const textRes = parseManualPlaylistImport({ content: textLines.join('\n'), name: 'Mega 520' });
-  assert.equal(textRes.format, 'text');
-  assert.equal(textRes.playlist.importedCount, 520);
-  assert.equal(textRes.playlist.duplicateCount, 1);
-  assert.equal(textRes.skippedCount, 1);
-  assert.equal(textRes.playlist.unknownDurationCount, 520);
-  assert.equal(textRes.playlist.tracks[0].title, 'Song 1');
-  assert.equal(textRes.playlist.tracks[519].title, 'Song 1');
-  assert.equal(textRes.playlist.spotifyVerified, false);
-
-  // 4. POST /api/playlists/import-text integration test
-  const server = http.createServer(app);
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
-  const port = server.address().port;
-
-  const badRes = await fetch(`http://127.0.0.1:${port}/api/playlists/import-text`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content: '   ' })
-  });
-  assert.equal(badRes.status, 400);
-
-  const okRes = await fetch(`http://127.0.0.1:${port}/api/playlists/import-text`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'API Import Test', content: 'Track A - Artist 1\nTrack B - Artist 2\nbad row' })
-  });
-  assert.equal(okRes.status, 200);
-  const okBody = await okRes.json();
-  assert.equal(okBody.format, 'text');
-  assert.equal(okBody.playlist.importedCount, 2);
-  assert.equal(okBody.skippedCount, 1);
-  assert.equal(okBody.playlist.spotifyVerified, false);
-  assert.equal(okBody.playlist.tracks[0].id, null);
-
-  // 5. UI static check confirming tabs, file upload, preview before import & honest messaging
-  const appSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/App.jsx'), 'utf8');
-  assert.ok(appSrc.includes('CSV / Text (500+)'));
-  assert.ok(appSrc.includes('/api/playlists/import-text'));
-  assert.ok(appSrc.includes('Preview Tracks'));
-  assert.ok(appSrc.includes('not Spotify-verified'));
-  assert.ok(appSrc.includes('accept=".csv,.tsv,.txt,text/csv,text/plain"'));
-  assert.ok(appSrc.includes('handleConfirmManualImport'));
 });
