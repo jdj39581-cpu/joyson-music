@@ -52,9 +52,76 @@ const INDEPENDENT_SPOTIFY_STATUS = {
   oauthEnabled: false
 };
 
+const DEFAULT_PRODUCTION_ORIGIN = 'https://joyson-music.onrender.com';
+
+function normalizeOrigin(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return parsed.origin;
+  } catch (e) {
+    return null;
+  }
+}
+
+function isLoopbackUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return false;
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(urlStr.trim());
+}
+
+function getAllowedOrigins() {
+  const allowed = new Set([DEFAULT_PRODUCTION_ORIGIN]);
+  const envList = (process.env.ALLOWED_ORIGINS || '').split(',');
+  for (const item of envList) {
+    const origin = normalizeOrigin(item);
+    if (origin) allowed.add(origin);
+  }
+  return allowed;
+}
+
+function isAllowedOrigin(origin) {
+  const normalized = normalizeOrigin(origin);
+  if (!normalized) return false;
+  if (process.env.NODE_ENV !== 'production' && isLoopbackUrl(normalized)) return true;
+  return getAllowedOrigins().has(normalized);
+}
+
+function isTrustedProxyRequest(req) {
+  const expected = (process.env.PROXY_SECRET || '').trim();
+  if (!expected) return false;
+  const provided = typeof req?.headers?.['x-proxy-secret'] === 'string'
+    ? req.headers['x-proxy-secret'].trim()
+    : '';
+  if (!provided) return false;
+  const expectedHash = crypto.createHash('sha256').update(expected).digest();
+  const providedHash = crypto.createHash('sha256').update(provided).digest();
+  return crypto.timingSafeEqual(expectedHash, providedHash);
+}
+
+function getClientIp(req) {
+  if (isTrustedProxyRequest(req)) {
+    const forwardedIp = typeof req?.headers?.['x-client-ip'] === 'string'
+      ? req.headers['x-client-ip'].trim()
+      : '';
+    if (/^[0-9a-fA-F:.]{3,45}$/.test(forwardedIp)) {
+      return forwardedIp;
+    }
+  }
+  return req.ip || 'unknown';
+}
+
 const app = express();
 app.set('trust proxy', 1);
-app.use(cors({ origin: true, credentials: true }));
+app.use(cors({
+  origin: (origin, callback) => {
+    // Allow non-CORS / same-origin / server-to-server requests without an Origin header
+    if (!origin) return callback(null, true);
+    if (isAllowedOrigin(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: true
+}));
 app.use(bodyParser.json({ limit: '2mb' }));
 
 // Lightweight sliding-window rate limiter protecting Auth & Spotify API routes
@@ -64,7 +131,7 @@ function createRateLimiter({ windowMs = 60 * 1000, max = 90, skipPaths = [] }) {
     if (process.env.NODE_ENV === 'test' || skipPaths.includes(req.path)) return next();
     const now = Date.now();
     if (hits.size > 2000) hits.clear();
-    const key = req.ip || 'unknown';
+    const key = getClientIp(req);
     const entry = hits.get(key) || { count: 0, resetAt: now + windowMs };
     if (now > entry.resetAt) {
       entry.count = 0;
@@ -108,25 +175,65 @@ function prunePendingStates(map) {
 }
 
 function getBaseUrl(req) {
-  const referer = req.headers['referer'] || req.headers['origin'] || '';
-  if (referer) {
-    try {
-      return new URL(referer).origin;
-    } catch (e) {}
+  // 1. Trust forwarded host/proto ONLY from our authenticated Cloudflare Pages proxy AND only if allowlisted.
+  if (isTrustedProxyRequest(req)) {
+    const fwdHost = typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '';
+    const fwdProto = typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+      : 'https';
+    if (fwdHost && (fwdProto === 'https' || fwdProto === 'http')) {
+      const proxyOrigin = normalizeOrigin(`${fwdProto}://${fwdHost}`);
+      if (proxyOrigin && isAllowedOrigin(proxyOrigin)) {
+        return proxyOrigin;
+      }
+    }
   }
 
+  // 2. Check Origin / Referer strictly against ALLOWED_ORIGINS (plus loopback for local dev).
+  const originHeader = req.headers['origin'];
+  if (originHeader) {
+    const normalized = normalizeOrigin(originHeader);
+    if (normalized && isAllowedOrigin(normalized)) {
+      return normalized;
+    }
+  }
+
+  const referer = req.headers['referer'];
+  if (referer) {
+    const normalized = normalizeOrigin(referer);
+    if (normalized && isAllowedOrigin(normalized)) {
+      return normalized;
+    }
+  }
+
+  // 3. Check Host header strictly against ALLOWED_ORIGINS (plus loopback).
   const host = req.get('host') || '';
   const protoHeader = req.headers['x-forwarded-proto'];
   const protocol = protoHeader
-    ? protoHeader.split(',')[0].trim()
+    ? String(protoHeader).split(',')[0].trim()
     : ((host.includes('localhost') || host.includes('127.0.0.1')) ? 'http' : (req.protocol || 'https'));
+  const hostOrigin = normalizeOrigin(`${protocol}://${host}`);
+  if (hostOrigin && isAllowedOrigin(hostOrigin)) {
+    return hostOrigin;
+  }
 
-  return `${protocol}://${host || 'joyson-music.onrender.com'}`;
+  return DEFAULT_PRODUCTION_ORIGIN;
 }
 
-function isLoopbackUrl(urlStr) {
-  if (!urlStr || typeof urlStr !== 'string') return false;
-  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(urlStr.trim());
+function resolveAllowedReturnUrl(req) {
+  const referer = req.headers['referer'];
+  if (referer) {
+    try {
+      const parsed = new URL(referer);
+      if (isAllowedOrigin(parsed.origin)) {
+        const cleanPath = (parsed.pathname || '/').replace(/^\/+/, '/');
+        return `${parsed.origin}${cleanPath}`;
+      }
+    } catch (e) {}
+  }
+  return `${getBaseUrl(req)}/`;
 }
 
 function resolveGoogleRedirectUri(req) {
@@ -135,8 +242,17 @@ function resolveGoogleRedirectUri(req) {
   const envUri = process.env.GOOGLE_REDIRECT_URI?.trim() || '';
 
   if (!isLocal) {
+    // Proxied request from an explicitly allowlisted frontend origin (e.g. Cloudflare Pages):
+    // keep the Google callback on that same origin so SameSite=Lax cookies stay first-party.
+    if (isTrustedProxyRequest(req) && isAllowedOrigin(baseUrl)) {
+      return `${baseUrl}/api/auth/google/callback`;
+    }
     if (envUri && !isLoopbackUrl(envUri)) {
-      return envUri;
+      const envOrigin = normalizeOrigin(envUri);
+      if (envOrigin && isAllowedOrigin(envOrigin)) {
+        return envUri;
+      }
+      console.warn(`Ignoring non-allowlisted GOOGLE_REDIRECT_URI origin (${envOrigin || 'invalid'}).`);
     }
     if (envUri && isLoopbackUrl(envUri)) {
       console.warn(`Ignoring loopback GOOGLE_REDIRECT_URI (${envUri}) on non-local host (${baseUrl}).`);
@@ -287,7 +403,7 @@ app.get('/api/auth/google/login', (req, res) => {
   prunePendingStates(pendingGoogleStates);
   const state = crypto.randomBytes(16).toString('hex');
   const redirectUri = resolveGoogleRedirectUri(req);
-  const returnUrl = req.headers['referer'] || getBaseUrl(req) + '/';
+  const returnUrl = resolveAllowedReturnUrl(req);
   pendingGoogleStates.set(state, { redirectUri, returnUrl, createdAt: Date.now() });
 
   const params = new URLSearchParams({
@@ -307,7 +423,9 @@ app.get('/api/auth/google/callback', async (req, res) => {
   const savedState = state ? pendingGoogleStates.get(state) : null;
   if (state) pendingGoogleStates.delete(state);
 
-  const returnUrl = savedState?.returnUrl || getBaseUrl(req) + '/';
+  const returnUrl = (savedState?.returnUrl && isAllowedOrigin(savedState.returnUrl))
+    ? savedState.returnUrl
+    : `${getBaseUrl(req)}/`;
   const cleanReturn = returnUrl.split('#')[0].split('?')[0];
 
   if (error || !code || !savedState) {
@@ -914,5 +1032,13 @@ if (require.main === module) {
     console.log(`🚀 AuraBeat Server listening on http://0.0.0.0:${PORT} (Local, Mobile & Cloud)`);
   });
 }
+
+app._securityHelpers = {
+  isAllowedOrigin,
+  isTrustedProxyRequest,
+  getClientIp,
+  resolveGoogleRedirectUri,
+  resolveAllowedReturnUrl
+};
 
 module.exports = app;

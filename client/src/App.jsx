@@ -147,6 +147,7 @@ export default function App() {
   const [importingSpotify, setImportingSpotify] = useState(false);
   const [spotifyImportError, setSpotifyImportError] = useState(null);
   const [spotifyImportSummary, setSpotifyImportSummary] = useState(null);
+  const [serverWaking, setServerWaking] = useState(false);
 
   const refreshAuthSession = async () => {
     try {
@@ -198,6 +199,28 @@ export default function App() {
     }
 
     refreshAuthSession();
+  }, []);
+
+  // Non-blocking backend wake-up indicator (only shows if /api/health takes >2.5s; never blocks initial UI)
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      if (!cancelled) setServerWaking(true);
+    }, 2500);
+
+    fetch("/api/health", { signal: controller.signal, cache: "no-store" })
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(timer);
+        if (!cancelled) setServerWaking(false);
+      });
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, []);
 
   const handleAuthSuccess = async () => {
@@ -1164,6 +1187,17 @@ export default function App() {
               </button>
             </div>
           </header>
+
+          {serverWaking && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mx-3 sm:mx-6 mt-2.5 px-3.5 py-2 rounded-xl bg-cyan-950/60 border border-cyan-500/30 flex items-center gap-2 text-[11px] text-cyan-100 flex-shrink-0"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-300 flex-shrink-0" />
+              <span>Waking up the music server… Saved library is ready while search, lyrics, and sign-in connect.</span>
+            </div>
+          )}
 
           {spotifyImportSummary && (
             <div className="mx-3 sm:mx-6 mt-3 p-3 rounded-2xl bg-[#0d1629] border border-cyan-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-200 flex-shrink-0">
