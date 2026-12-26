@@ -1,4 +1,4 @@
-// client/functions/api/[[path]].js
+// functions/api/[[path]].js
 // Cloudflare Pages Function: same-origin /api/* reverse proxy to the fixed Render backend.
 // Preserves first-party SameSite=Lax cookies, OAuth 302 redirects, and client IP safely.
 

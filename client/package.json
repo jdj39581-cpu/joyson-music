@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite",
     "dev:server": "node ../server/index.js",
+    "prebuild": "node -e \"const fs=require('fs'),cp=require('child_process');const req=['@vitejs/plugin-react','lucide-react','qrcode.react'];if(req.some(p=>fs.existsSync('node_modules/'+p)===false)){cp.execSync('npm ci --include=dev',{stdio:'inherit'})}\"",
     "build": "vite build",
     "preview": "vite preview"
   },

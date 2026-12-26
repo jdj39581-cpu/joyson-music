@@ -8,7 +8,7 @@ process.env.NODE_ENV = 'test';
 
 const app = require('../index');
 
-const PROXY_FILE = path.resolve(__dirname, '../../client/functions/api/[[path]].js');
+const PROXY_FILE = path.resolve(__dirname, '../../functions/api/[[path]].js');
 
 test('Cloudflare Pages Function proxy: fixed backend, header overwrite, redirect manual & multi Set-Cookie preservation', async (t) => {
   const { onRequest, buildProxyTargetUrl, FIXED_BACKEND_ORIGIN } = await import(pathToFileURL(PROXY_FILE).href);
