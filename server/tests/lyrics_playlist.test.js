@@ -942,3 +942,42 @@ test('Strict lyrics validation: rejects partial titles, unrequested remixes, emp
     ) >= 300
   );
 });
+
+test('Enhanced LRC word timestamps: preserves genuine word tags, never fabricates words, reports timingPrecision & duration notice UI', () => {
+  const { parseLrc, detectTimingPrecision } = require('../lyricsService');
+
+  // 1. Standard line-level LRC -> NO fabricated word timestamps, timingPrecision === 'line'
+  const lineOnly = parseLrc('[00:25.98] भीगी-भीगी सड़कों पे मैं तेरा इंतज़ार करूँ\n[00:32.10] धीरे-धीरे दिल की ज़मीन पे');
+  assert.equal(lineOnly.length, 3); // includes Intro marker at 0s
+  assert.equal(lineOnly[1].words, undefined, 'Must NEVER fabricate word timestamps for line-level LRC');
+  assert.equal(lineOnly[1].text, 'भीगी-भीगी सड़कों पे मैं तेरा इंतज़ार करूँ');
+  assert.equal(detectTimingPrecision(lineOnly), 'line');
+
+  // 2. Genuine enhanced LRC <mm:ss.xx> tags -> preserved accurately, timingPrecision === 'word'
+  const enhanced = parseLrc('[00:10.00]<00:10.00>I <00:10.50>found <00:11.10>a <00:11.40>love');
+  assert.equal(enhanced.length, 2); // includes Intro marker at 0s
+  const line = enhanced[1];
+  assert.equal(line.text, 'I found a love');
+  assert.deepEqual(line.words, [
+    { time: 10.0, text: 'I' },
+    { time: 10.5, text: 'found' },
+    { time: 11.1, text: 'a' },
+    { time: 11.4, text: 'love' }
+  ]);
+  assert.equal(detectTimingPrecision(enhanced), 'word');
+
+  // 3. Empty/missing -> timingPrecision === 'none'
+  assert.equal(detectTimingPrecision([]), 'none');
+
+  // 4. UI distinguishes Word-synced vs Line-synced, warns on >8s video/lyrics cut drift, and resets scroll on seekRevision
+  const theaterSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/components/LyricsTheater.jsx'), 'utf8');
+  const playerSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/components/Player.jsx'), 'utf8');
+  assert.ok(theaterSrc.includes('"Word-synced"'));
+  assert.ok(theaterSrc.includes('"Line-synced"'));
+  assert.ok(theaterSrc.includes('Timing may differ from this video cut'));
+  assert.ok(theaterSrc.includes('seekRevision'));
+  assert.ok(playerSrc.includes('timingPrecision'));
+  assert.ok(playerSrc.includes('lastReportedTimeRef.current = clamped'));
+  assert.ok(playerSrc.includes('setSeekRevision'));
+  assert.ok(!playerSrc.includes('Math.min(duration || 300, time)'));
+});

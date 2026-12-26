@@ -674,6 +674,7 @@ export default function Player({
   });
   const [activeVariantIndex, setActiveVariantIndex] = useState(-1);
   const [lyricsSyncOffset, setLyricsSyncOffset] = useState(0);
+  const [seekRevision, setSeekRevision] = useState(0);
 
   // AI DJ
   const [isAiDjActive, setIsAiDjActive] = useState(false);
@@ -1341,6 +1342,7 @@ export default function Player({
           loading: false,
           found: Boolean(data.found),
           synced: Boolean(data.synced),
+          timingPrecision: data.timingPrecision || (data.synced ? 'line' : 'none'),
           instrumental: Boolean(data.instrumental),
           ambiguityDetected: Boolean(data.ambiguityDetected),
           availableLanguages: Array.isArray(data.availableLanguages) ? data.availableLanguages : [],
@@ -1436,12 +1438,15 @@ export default function Player({
   };
 
   const handleSeekToTime = (time) => {
-    const clamped = Math.max(0, Math.min(duration || 300, time));
+    const rawTime = Number(time);
+    if (!Number.isFinite(rawTime)) return;
+    const clamped = duration && duration > 0 ? Math.max(0, Math.min(duration, rawTime)) : Math.max(0, rawTime);
+    lastReportedTimeRef.current = clamped;
     setCurrentTime(clamped);
-    if (ytPlayerRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
+    setSeekRevision(prev => prev + 1);
+    if (activeEngineRef.current === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
       try { ytPlayerRef.current.seekTo(clamped, true); } catch (e) {}
-    }
-    if (audioRef.current) {
+    } else if (activeEngineRef.current === 'audio' && audioRef.current) {
       try { audioRef.current.currentTime = clamped; } catch (e) {}
     }
   };
@@ -2448,6 +2453,7 @@ export default function Player({
           onReportIncorrectLyrics={handleReportIncorrectLyrics}
           onSelectLyricsLanguage={handleSelectLyricsLanguage}
           selectedLyricsLanguage={selectedLyricsLanguage}
+          seekRevision={seekRevision}
         />
       )}
 

@@ -219,8 +219,38 @@ function computeTokenOverlap(tokensA, tokensB) {
   return matches / Math.max(tokensA.length, tokensB.length);
 }
 
+function parseTimeTagToSec(minsStr, secsStr, fracStr, globalOffsetSec = 0) {
+  const mins = parseInt(minsStr, 10);
+  const secs = parseInt(secsStr, 10);
+  const frac = fracStr ? parseInt(fracStr, 10) / Math.pow(10, fracStr.length) : 0;
+  return Math.max(0, Number((mins * 60 + secs + frac + globalOffsetSec).toFixed(2)));
+}
+
 /**
- * Parse standard LRC format into chronologically sorted timestamped objects
+ * Parse genuine enhanced LRC word-level tags (<mm:ss.xx>) when present.
+ * Returns null when no genuine word tags exist — NEVER fabricates or distributes timestamps!
+ */
+function parseEnhancedWords(rawLineWithoutLineTags, globalOffsetSec = 0) {
+  const wordTagRegex = /<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>/g;
+  const tagMatches = [...rawLineWithoutLineTags.matchAll(wordTagRegex)];
+  if (tagMatches.length === 0) return null;
+
+  const words = [];
+  for (let i = 0; i < tagMatches.length; i++) {
+    const m = tagMatches[i];
+    const startIdx = m.index + m[0].length;
+    const endIdx = i < tagMatches.length - 1 ? tagMatches[i + 1].index : rawLineWithoutLineTags.length;
+    const text = rawLineWithoutLineTags.slice(startIdx, endIdx).trim();
+    if (!text) continue;
+    const time = parseTimeTagToSec(m[1], m[2], m[3], globalOffsetSec);
+    words.push({ time, text });
+  }
+  return words.length >= 2 ? words : null;
+}
+
+/**
+ * Parse standard & enhanced LRC format into chronologically sorted timestamped objects.
+ * Preserves genuine <mm:ss.xx> word timestamps when provided; never invents word timings.
  */
 function parseLrc(lrcString) {
   if (!lrcString || typeof lrcString !== 'string') return [];
@@ -239,25 +269,24 @@ function parseLrc(lrcString) {
     const matches = [...rawLine.matchAll(timeTagRegex)];
     if (matches.length === 0) continue;
 
-    const textContent = rawLine
-      .replace(timeTagRegex, '')
-      .replace(/<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/g, '') // Strip enhanced LRC word tags cleanly if present
+    const withoutLineTags = rawLine.replace(timeTagRegex, '');
+    const genuineWords = parseEnhancedWords(withoutLineTags, globalOffsetSec);
+    const textContent = withoutLineTags
+      .replace(/<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/g, '')
+      .replace(/\s+/g, ' ')
       .trim();
 
     for (const m of matches) {
-      const mins = parseInt(m[1], 10);
-      const secs = parseInt(m[2], 10);
-      let frac = 0;
-      if (m[3]) {
-        // Handle 1, 2, or 3 digit milliseconds (.5 -> 0.5, .27 -> 0.27, .275 -> 0.275)
-        frac = parseInt(m[3], 10) / Math.pow(10, m[3].length);
-      }
-      const timeSec = Math.max(0, Number((mins * 60 + secs + frac + globalOffsetSec).toFixed(2)));
-      parsed.push({
+      const timeSec = parseTimeTagToSec(m[1], m[2], m[3], globalOffsetSec);
+      const entry = {
         time: timeSec,
         text: textContent,
         isInstrumental: textContent.length === 0
-      });
+      };
+      if (genuineWords && !entry.isInstrumental) {
+        entry.words = genuineWords;
+      }
+      parsed.push(entry);
     }
   }
 
@@ -277,7 +306,9 @@ function parseLrc(lrcString) {
         cleaned.push({ time: item.time, text: '♪ • • • ♪', isInstrumental: true });
       }
     } else {
-      cleaned.push({ time: item.time, text: item.text, isInstrumental: false });
+      const out = { time: item.time, text: item.text, isInstrumental: false };
+      if (item.words) out.words = item.words;
+      cleaned.push(out);
     }
   }
 
@@ -292,6 +323,12 @@ function parseLrc(lrcString) {
   }
 
   return cleaned;
+}
+
+function detectTimingPrecision(parsedLines) {
+  if (!Array.isArray(parsedLines) || parsedLines.length === 0) return 'none';
+  const hasGenuineWords = parsedLines.some(l => !l.isInstrumental && Array.isArray(l.words) && l.words.length >= 2);
+  return hasGenuineWords ? 'word' : 'line';
 }
 
 function isMostlyLatin(text) {
@@ -659,6 +696,7 @@ const SCRIPT_TO_LANGUAGE_OPTION = {
         result: {
           found: true,
           synced: true,
+          timingPrecision: detectTimingPrecision(parsed),
           instrumental: false,
           confidence: bestScore,
           detectedScript: bestScript,
@@ -687,6 +725,7 @@ const SCRIPT_TO_LANGUAGE_OPTION = {
       result: {
         found: true,
         synced: false,
+        timingPrecision: 'none',
         instrumental: false,
         confidence: bestScore,
         detectedScript: bestScript,
@@ -806,6 +845,7 @@ async function getSynchronizedLyrics({ title, artist = '', album = '', duration 
       result = {
         found: false,
         synced: false,
+        timingPrecision: 'none',
         instrumental: false,
         ambiguityDetected: false,
         source: null,
@@ -868,6 +908,7 @@ async function getSynchronizedLyrics({ title, artist = '', album = '', duration 
 module.exports = {
   getSynchronizedLyrics,
   parseLrc,
+  detectTimingPrecision,
   cleanTrackTitle,
   scoreCandidate,
   extractVersionTags,

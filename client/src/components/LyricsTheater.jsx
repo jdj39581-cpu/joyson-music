@@ -60,7 +60,8 @@ export default function LyricsTheater({
   onClose,
   onReportIncorrectLyrics = null,
   onSelectLyricsLanguage = null,
-  selectedLyricsLanguage = null
+  selectedLyricsLanguage = null,
+  seekRevision = 0
 }) {
   const containerRef = useRef(null);
   const fullscreenContainerRef = useRef(null);
@@ -80,6 +81,20 @@ export default function LyricsTheater({
   const lines = lyricsState?.lyrics || [];
   const plainLines = lyricsState?.plainLines || [];
   const isSynced = Boolean(lyricsState?.synced && lines.length > 0);
+  const hasGenuineWordTiming = Boolean(
+    isSynced &&
+    (lyricsState?.timingPrecision === "word" ||
+      lines.some(l => !l.isInstrumental && Array.isArray(l.words) && l.words.length >= 2))
+  );
+  const timingModeLabel = hasGenuineWordTiming ? "Word-synced" : "Line-synced";
+  const lyricsDurationSec = typeof lyricsState?.duration === "number" && lyricsState.duration > 20 ? lyricsState.duration : null;
+  const mediaDurationSec = typeof duration === "number" && duration > 20 ? duration : null;
+  const durationDiffSec = isSynced && mediaDurationSec && lyricsDurationSec
+    ? Math.abs(mediaDurationSec - lyricsDurationSec)
+    : 0;
+  const showDurationMismatchNotice = Boolean(
+    playbackSource === "youtube" && durationDiffSec > 8
+  );
   const openingPreviewLines = isSynced
     ? lines.filter(l => !l.isInstrumental).slice(0, 4).map(l => l.text)
     : plainLines.slice(0, 4);
@@ -120,10 +135,10 @@ export default function LyricsTheater({
     }
   }, [activeLyricIndex, isExpanded, isFullscreen, isPlaying, syncOffset, userScrollingPaused, track?.title]);
 
-  // Immediately re-enable auto-center when user seeks or changes track
+  // Immediately re-enable auto-center when user seeks via scrubber bar or changes track
   useEffect(() => {
     setUserScrollingPaused(false);
-  }, [track?.title, track?.artist]);
+  }, [track?.title, track?.artist, seekRevision]);
 
   const handleManualWheelOrTouch = () => {
     setUserScrollingPaused(true);
@@ -175,6 +190,14 @@ export default function LyricsTheater({
               <span>30s preview playing — full-song timestamps shown</span>
             </div>
           )}
+          {showDurationMismatchNotice && (
+            <div className="mb-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-200 text-[11px] font-semibold">
+              <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+              <span>
+                Timing may differ from this video cut (video {formatTime(mediaDurationSec)} vs lyrics {formatTime(lyricsDurationSec)}) — adjust -/+ sync offset if needed
+              </span>
+            </div>
+          )}
           {lines.map((line, idx) => {
             const isActive = idx === activeLyricIndex;
             const isPast = idx < activeLyricIndex;
@@ -217,7 +240,29 @@ export default function LyricsTheater({
                 }`}
               >
                 <span className={line.isInstrumental ? "tracking-widest text-cyan-300/80 animate-pulse" : ""}>
-                  {line.text}
+                  {isActive && Array.isArray(line.words) && line.words.length >= 2 ? (
+                    line.words.map((w, wi) => {
+                      const nextWordTime = wi < line.words.length - 1 ? line.words[wi + 1].time : Infinity;
+                      const isWordActive = adjustedTime >= w.time && adjustedTime < nextWordTime;
+                      const isWordPast = adjustedTime >= nextWordTime;
+                      return (
+                        <span
+                          key={`${idx}-w-${wi}`}
+                          className={`transition-colors duration-100 ${
+                            isWordActive
+                              ? "text-[#ffffff] drop-shadow-[0_0_16px_rgba(34,211,238,0.95)]"
+                              : isWordPast
+                                ? "text-[#9ef8ff]"
+                                : "text-slate-300/65"
+                          }`}
+                        >
+                          {w.text}{wi < line.words.length - 1 ? " " : ""}
+                        </span>
+                      );
+                    })
+                  ) : (
+                    line.text
+                  )}
                 </span>
                 <span
                   className={`text-[10px] font-mono flex-shrink-0 transition-opacity ${
@@ -331,7 +376,7 @@ export default function LyricsTheater({
                 ) : isSynced ? (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 font-bold flex items-center gap-1 shadow-[0_0_12px_rgba(34,211,238,0.25)]">
                     <CheckCircle2 className="w-3 h-3 text-cyan-300" />
-                    <span>Synchronized • {lyricsState.source || "LRCLIB"} (community)</span>
+                    <span>{timingModeLabel} • {lyricsState.source || "LRCLIB"} (community)</span>
                   </span>
                 ) : lyricsState?.instrumental ? (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 border border-cyan-400/30 font-bold">
@@ -584,7 +629,7 @@ export default function LyricsTheater({
                 <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
                 <span>
                   {isSynced
-                    ? `Live Synced • ${
+                    ? `${timingModeLabel} • ${
                         playbackSource === "youtube"
                           ? "YouTube Full Player"
                           : playbackSource === "audio"
