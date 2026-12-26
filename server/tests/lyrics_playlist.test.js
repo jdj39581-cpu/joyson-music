@@ -838,3 +838,107 @@ test('Separate synced/plain/miss caches, retry on transient 503, in-flight dedup
   assert.equal(pickActive(sampleLines, 5.5), 0); // rewind
   assert.equal(pickActive(sampleLines, 10.5 * 1.0), 1); // media-clock invariant to playbackRate
 });
+
+test('Strict lyrics validation: rejects partial titles, unrequested remixes, empty artist, >35s duration drift; preserves Sanam Re & initials', () => {
+  const { scoreCandidate } = require('../lyricsService');
+  const enLines = Array.from({ length: 10 }, (_, i) => `[00:${10 + i * 5}.00] line ${i}`).join('\n');
+  const hiLines = Array.from({ length: 10 }, (_, i) => `[00:${10 + i * 5}.00] भीगी भीगी सड़कों पे ${i}`).join('\n');
+
+  // 1. Different song sharing 2 of 3 words must be hard-rejected
+  assert.equal(
+    scoreCandidate(
+      { trackName: 'Love You More', artistName: 'Test Artist', duration: 210, syncedLyrics: enLines },
+      'Love You Forever',
+      'Test Artist',
+      210,
+      '',
+      'english'
+    ),
+    -999
+  );
+
+  // 2. Unrequested remix even with same script + artist must be hard-rejected
+  assert.equal(
+    scoreCandidate(
+      { trackName: 'Kesariya (Remix)', artistName: 'Arijit Singh', duration: 318, syncedLyrics: hiLines },
+      'Kesariya',
+      'Arijit Singh',
+      268,
+      '',
+      'hindi'
+    ),
+    -999
+  );
+
+  // 3. Empty query artist must be hard-rejected (never guess arbitrary artist)
+  assert.equal(
+    scoreCandidate(
+      { trackName: 'Kesariya', artistName: 'Random Singer', duration: 268, syncedLyrics: enLines },
+      'Kesariya',
+      '',
+      268,
+      '',
+      'english'
+    ),
+    -999
+  );
+
+  // 4. Duration off by > 35s must be hard-rejected
+  assert.equal(
+    scoreCandidate(
+      { trackName: 'Believer', artistName: 'Imagine Dragons', duration: 300, syncedLyrics: enLines },
+      'Believer',
+      'Imagine Dragons',
+      204,
+      '',
+      'english'
+    ),
+    -999
+  );
+
+  // 5. Reordered exact word-set is allowed
+  assert.ok(
+    scoreCandidate(
+      { trackName: 'Lambiyan Raataan', artistName: 'Jubin Nautiyal', duration: 230, syncedLyrics: enLines },
+      'Raataan Lambiyan',
+      'Jubin Nautiyal',
+      230,
+      '',
+      ''
+    ) >= 110
+  );
+
+  // 6. Bullet separator (•) and initialism normalization (K.K. <-> KK) match accurately
+  assert.ok(
+    scoreCandidate(
+      { trackName: 'Singara Siriye', artistName: 'B. Ajaneesh Loknath • Vijay Prakash • Ananya Bhat', duration: 281, syncedLyrics: enLines },
+      'Singara Siriye',
+      'Vijay Prakash, Ananya Bhat',
+      281,
+      '',
+      ''
+    ) >= 110
+  );
+  assert.ok(
+    scoreCandidate(
+      { trackName: 'Make Some Noise For The Desi Boyz', artistName: 'K.K. & Bob', duration: 244, syncedLyrics: enLines },
+      'Make Some Noise For The Desi Boyz',
+      'Pritam, KK, Bob',
+      244,
+      '',
+      ''
+    ) >= 110
+  );
+
+  // 7. Sanam Re regression: exact match scores highly and stays preserved
+  assert.ok(
+    scoreCandidate(
+      { trackName: 'Sanam Re (From "Sanam Re")', artistName: 'Mithoon', albumName: 'Sanam Re', duration: 308, syncedLyrics: hiLines },
+      'Sanam Re',
+      'Mithoon, Arijit Singh',
+      308,
+      '',
+      'hindi'
+    ) >= 300
+  );
+});

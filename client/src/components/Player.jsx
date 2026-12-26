@@ -64,6 +64,88 @@ function parseDurationToSeconds(durationStr, durationSeconds, durationMs) {
   return null;
 }
 
+// Per-browser YouTube video ID cache (Render Free tier loses server disk/RAM on restarts!)
+// Bounded to 300 tracks, 30-day TTL, evicted automatically on YouTube IFrame error.
+const LOCAL_YT_CACHE_KEY = "aurabeat_yt_video_cache_v1";
+const LOCAL_YT_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_LOCAL_YT_CACHE = 300;
+const YT_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+
+function buildLocalYtCacheKey(title, artist = "") {
+  const cleanTitle = String(title || "")
+    .toLowerCase()
+    .replace(/\(from\s+["']?[^)"']+["']?\)/gi, " ")
+    .replace(/\[(official|lyric|lyrics|audio|video|hd|4k|full song|music video|visualizer|mv)[^\]]*\]/gi, " ")
+    .replace(/\((official|lyric|lyrics|audio|video|hd|4k|full song|music video|visualizer|mv|feat\.|ft\.)[^)]*\)/gi, " ")
+    .replace(/[^a-z0-9\s\u0900-\u0D7F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const primaryArtist = String(artist || "")
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\/|\bx\b/i)[0]
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u0D7F]/g, "")
+    .trim();
+  return cleanTitle ? `${cleanTitle}::${primaryArtist}` : "";
+}
+
+function readLocalYtCacheMap() {
+  try {
+    const raw = localStorage.getItem(LOCAL_YT_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeLocalYtCacheMap(map) {
+  try {
+    const entries = Object.entries(map || {});
+    if (entries.length > MAX_LOCAL_YT_CACHE) {
+      entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+      map = Object.fromEntries(entries.slice(0, MAX_LOCAL_YT_CACHE));
+    }
+    localStorage.setItem(LOCAL_YT_CACHE_KEY, JSON.stringify(map));
+  } catch (e) {}
+}
+
+function getLocalCachedVideoIds(title, artist = "") {
+  const key = buildLocalYtCacheKey(title, artist);
+  if (!key) return [];
+  const map = readLocalYtCacheMap();
+  const entry = map[key];
+  if (!entry || !Array.isArray(entry.videoIds) || entry.expiresAt <= Date.now()) {
+    return [];
+  }
+  return entry.videoIds.filter(id => YT_VIDEO_ID_RE.test(String(id || "")));
+}
+
+function saveLocalCachedVideoIds(title, artist = "", videoIds = []) {
+  const key = buildLocalYtCacheKey(title, artist);
+  const cleanIds = [...new Set((videoIds || []).filter(id => YT_VIDEO_ID_RE.test(String(id || ""))))].slice(0, 4);
+  if (!key || cleanIds.length === 0) return;
+  const map = readLocalYtCacheMap();
+  const now = Date.now();
+  map[key] = { videoIds: cleanIds, updatedAt: now, expiresAt: now + LOCAL_YT_CACHE_TTL_MS };
+  writeLocalYtCacheMap(map);
+}
+
+function evictLocalCachedVideoId(title, artist = "", badVideoId = "") {
+  const key = buildLocalYtCacheKey(title, artist);
+  if (!key || !YT_VIDEO_ID_RE.test(String(badVideoId || ""))) return;
+  const map = readLocalYtCacheMap();
+  const entry = map[key];
+  if (!entry || !Array.isArray(entry.videoIds)) return;
+  const next = entry.videoIds.filter(id => id !== badVideoId);
+  if (next.length > 0) {
+    map[key] = { ...entry, videoIds: next, updatedAt: Date.now() };
+  } else {
+    delete map[key];
+  }
+  writeLocalYtCacheMap(map);
+}
+
 // Clean Spotify & YouTube SVG Icons
 function SpotifyIcon({ className = "w-4 h-4" }) {
   return (
@@ -758,6 +840,7 @@ export default function Player({
     }
     failedYtVideoIdsRef.current.add(videoId);
     if (track?.title) {
+      evictLocalCachedVideoId(track.title, track.artist || '', videoId);
       fetch('/api/candidate-videos/invalidate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1476,11 +1559,14 @@ export default function Player({
       })
       .catch(() => {});
 
-    // Attempt 1: Official YouTube Data API v3 Embed Lookup (skip session-failed video IDs)
+    // Attempt 1: Official YouTube Data API v3 Embed Lookup (check per-browser localStorage cache first — survives Render Free restarts!)
+    const localCached = getLocalCachedVideoIds(track.title, track.artist || "");
     const rawCandidates = [
       ...(track.youtubeVideoId ? [track.youtubeVideoId] : []),
-      ...(Array.isArray(track.candidateVideoIds) ? track.candidateVideoIds : [])
+      ...(Array.isArray(track.candidateVideoIds) ? track.candidateVideoIds : []),
+      ...localCached
     ].filter((id, idx, arr) => id && arr.indexOf(id) === idx && !failedYtVideoIdsRef.current.has(id));
+    const cameFromLocal = !(track.youtubeVideoId || (Array.isArray(track.candidateVideoIds) && track.candidateVideoIds.length > 0)) && localCached.length > 0;
     let videoId = rawCandidates[0] || null;
     let resolvedCandidates = rawCandidates;
     let ytUnavailableMsg = "";
@@ -1488,7 +1574,7 @@ export default function Player({
       candidatesFound: rawCandidates.length,
       verifiedCount: rawCandidates.length,
       rejectedCount: 0,
-      cacheStatus: rawCandidates.length > 0 ? "hit" : "miss",
+      cacheStatus: rawCandidates.length > 0 ? (cameFromLocal ? "local_hit" : "hit") : "miss",
       validationResult: rawCandidates.length > 0 ? "cached_valid" : "pending"
     };
 
@@ -1512,6 +1598,7 @@ export default function Player({
           if (usable.length > 0) {
             videoId = usable[0];
             resolvedCandidates = usable;
+            saveLocalCachedVideoIds(track.title, track.artist || "", usable);
             setTracks(prev => prev.map(t => (trackMatchesRef(t, track)) ? { ...t, youtubeVideoId: videoId, candidateVideoIds: usable } : t));
             setCurrentTrack(prev => (trackMatchesRef(prev, track)) ? { ...prev, youtubeVideoId: videoId, candidateVideoIds: usable } : prev);
           } else {
@@ -1651,6 +1738,7 @@ export default function Player({
       actualDurationSeconds: null
     });
     if (activeTrack) {
+      saveLocalCachedVideoIds(activeTrack.title, activeTrack.artist || "", [videoId]);
       const updated = {
         ...activeTrack,
         youtubeVideoId: videoId,

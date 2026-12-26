@@ -201,8 +201,19 @@ test('Playback reliability: YouTube cache, dedup, embeddability check, quota cir
   assert.ok(playerSrc.includes('handlePlayManualYouTubeUrl'));
   assert.ok(playerSrc.includes('Paste YouTube video URL to play full song'));
   assert.ok(playerSrc.includes('Full-length YouTube playback'));
+  assert.ok(playerSrc.includes('aurabeat_yt_video_cache_v1'));
+  assert.ok(playerSrc.includes('getLocalCachedVideoIds'));
+  assert.ok(playerSrc.includes('saveLocalCachedVideoIds'));
+  assert.ok(playerSrc.includes('evictLocalCachedVideoId'));
+  assert.ok(playerSrc.includes('local_hit'));
   assert.ok(theaterSrc.includes('onSelectLyricsLanguage'));
   assert.ok(theaterSrc.includes('Language: {selectedLyricsLanguage}'));
+  assert.ok(theaterSrc.includes('Lyrics Preview'));
+  assert.ok(theaterSrc.includes('Show Lyrics'));
+  assert.ok(theaterSrc.includes('openingPreviewLines'));
+  assert.ok(theaterSrc.includes('YouTube Full Player'));
+  assert.ok(!theaterSrc.includes('duration || 210'));
+  assert.ok(!theaterSrc.includes('Spotify Playback'));
 });
 
 test('Permanent playback reliability: daily PT quota reset vs 429, persistent disk cache, normalized keys, playlist hydration & invalidation', async (t) => {

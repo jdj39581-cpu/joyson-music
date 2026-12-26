@@ -36,7 +36,7 @@ export default function LyricsTheater({
   currentTime,
   duration,
   isPlaying,
-  playbackSource, // 'spotify' | 'youtube' | 'audio'
+  playbackSource, // 'youtube' | 'audio' | 'unavailable'
   syncOffset = 0,
   onSyncOffsetChange,
   onSelectVariant,
@@ -78,7 +78,11 @@ export default function LyricsTheater({
 
   const adjustedTime = Math.max(0, (currentTime || 0) + (syncOffset || 0));
   const lines = lyricsState?.lyrics || [];
+  const plainLines = lyricsState?.plainLines || [];
   const isSynced = Boolean(lyricsState?.synced && lines.length > 0);
+  const openingPreviewLines = isSynced
+    ? lines.filter(l => !l.isInstrumental).slice(0, 4).map(l => l.text)
+    : plainLines.slice(0, 4);
 
   // Compute exact active lyric line for current playback position (-1 before first timestamp!)
   const activeLyricIndex = (() => {
@@ -114,7 +118,7 @@ export default function LyricsTheater({
     } else if (isExpanded && containerRef.current && activeLineRef.current) {
       centerActiveLine(containerRef.current, activeLineRef.current, "smooth");
     }
-  }, [activeLyricIndex, isExpanded, isFullscreen, userScrollingPaused, track?.title]);
+  }, [activeLyricIndex, isExpanded, isFullscreen, isPlaying, syncOffset, userScrollingPaused, track?.title]);
 
   // Immediately re-enable auto-center when user seeks or changes track
   useEffect(() => {
@@ -155,7 +159,7 @@ export default function LyricsTheater({
     }
 
     if (isSynced) {
-      const isShortPreview = playbackSource === "audio" && duration > 0 && duration <= 35;
+      const isShortPreview = playbackSource === "audio" && (!duration || duration <= 35);
       return (
         <div
           ref={scrollRef}
@@ -427,11 +431,11 @@ export default function LyricsTheater({
             <button
               type="button"
               onClick={onToggleFullscreen}
-              className="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/25 to-blue-600/25 hover:from-cyan-500/40 hover:to-blue-600/40 text-cyan-200 border border-cyan-400/35 text-xs font-bold flex items-center gap-1.5 transition-all"
-              title="Open Fullscreen Glowing Lyrics Stage"
+              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/25 to-blue-600/25 hover:from-cyan-500/40 hover:to-blue-600/40 text-cyan-200 border border-cyan-400/35 text-xs font-bold flex items-center gap-1.5 transition-all"
+              title="Open Fullscreen Complete Synchronized Lyrics"
             >
               <Maximize2 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Lyrics View</span>
+              <span>Show Lyrics</span>
             </button>
 
             <button
@@ -502,10 +506,59 @@ export default function LyricsTheater({
           </div>
         </div>
 
-        {/* Scrollable Synchronized Lyrics Stage */}
+        {/* Compact Lyrics Preview Card (Spotify-inspired, AuraBeat dark/neon identity) */}
+        {!isExpanded && (
+          <div className="relative z-10 px-4 sm:px-6 py-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-extrabold uppercase tracking-widest text-cyan-300">
+                Lyrics Preview
+              </h3>
+              <button
+                type="button"
+                onClick={onToggleFullscreen}
+                className="px-3 py-1 rounded-full bg-cyan-500/20 hover:bg-cyan-400 hover:text-slate-950 border border-cyan-400/35 text-cyan-100 text-[11px] font-bold transition-all"
+              >
+                Show Lyrics
+              </button>
+            </div>
+            {lyricsState?.loading ? (
+              <p className="text-xs text-cyan-200/75">Fetching synchronized lyrics...</p>
+            ) : openingPreviewLines.length > 0 ? (
+              <div className="space-y-1.5">
+                {openingPreviewLines.map((txt, idx) => (
+                  <p
+                    key={idx}
+                    className={`text-sm sm:text-base leading-snug font-semibold ${
+                      idx === 0 ? "text-cyan-100" : "text-slate-300/80"
+                    }`}
+                  >
+                    {txt}
+                  </p>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-400">
+                {lyricsState?.ambiguityDetected
+                  ? "Multiple versions found; click expand to choose your preferred language."
+                  : lyricsState?.instrumental
+                    ? "Instrumental track."
+                    : lyricsState?.message || "Lyrics unavailable for this track."}
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* Scrollable Complete Synchronized Lyrics Stage */}
         {isExpanded && (
-          <div className="relative z-10 h-72 sm:h-80">
-            {renderLyricsBody(containerRef, activeLineRef, false)}
+          <div className="relative z-10">
+            <div className="px-4 sm:px-6 pt-3 pb-1 flex items-center justify-between">
+              <span className="text-[11px] font-extrabold uppercase tracking-widest text-cyan-300/85">
+                Lyrics Preview • {isSynced ? `${lines.filter(l => !l.isInstrumental).length} synced lines` : plainLines.length > 0 ? `${plainLines.length} lines (not synchronized)` : "Status"}
+              </span>
+            </div>
+            <div className="h-72 sm:h-80">
+              {renderLyricsBody(containerRef, activeLineRef, false)}
+            </div>
           </div>
         )}
       </div>
@@ -531,8 +584,16 @@ export default function LyricsTheater({
                 <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
                 <span>
                   {isSynced
-                    ? `Live Synced • ${playbackSource === "spotify" ? "Spotify Playback" : "AuraBeat Audio"}`
-                    : "AuraBeat Lyrics Stage"}
+                    ? `Live Synced • ${
+                        playbackSource === "youtube"
+                          ? "YouTube Full Player"
+                          : playbackSource === "audio"
+                            ? `Preview only — ${duration && duration <= 35 ? `${Math.round(duration)}s` : "15/30s"} (iTunes)`
+                            : "AuraBeat Audio"
+                      }`
+                    : lyricsState?.found && plainLines.length > 0
+                      ? "Plain Lyrics (not synchronized)"
+                      : "AuraBeat Lyrics Stage"}
                 </span>
               </span>
               {lyricsState?.variants?.length > 0 && (
@@ -597,13 +658,14 @@ export default function LyricsTheater({
                   <input
                     type="range"
                     min="0"
-                    max={duration || 210}
+                    max={duration && duration > 0 ? duration : 0}
                     step="0.5"
-                    value={Math.min(currentTime, duration || 210)}
+                    value={duration && duration > 0 ? Math.min(currentTime, duration) : 0}
+                    disabled={!duration || duration <= 0}
                     onChange={(e) => onSeekToTime && onSeekToTime(parseFloat(e.target.value))}
                     className="w-full h-1.5 bg-white/15 accent-cyan-400 rounded-full cursor-pointer"
                   />
-                  <span className="w-10">{formatTime(duration || 210)}</span>
+                  <span className="w-10">{duration && duration > 0 ? formatTime(duration) : "—"}</span>
                 </div>
 
                 <div className="flex items-center justify-center gap-5">

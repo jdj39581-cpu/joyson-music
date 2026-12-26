@@ -193,11 +193,18 @@ function extractPrimaryArtist(artist) {
     .trim();
 }
 
+function normalizeArtistName(str) {
+  return normalizeText(str)
+    .replace(/\b([a-z])\s+([a-z])\b/g, '$1$2') // collapse short initials like "k.k." -> "k k" -> "kk"
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function extractAllArtistTokens(artist) {
   if (!artist) return [];
   return String(artist)
-    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\//i)
-    .map(a => normalizeText(a))
+    .split(/,|&|•|\bfeat\.?\b|\bft\.?\b|\//i)
+    .map(a => normalizeArtistName(a))
     .filter(a => a.length >= 2);
 }
 
@@ -296,8 +303,9 @@ function isMostlyLatin(text) {
 
 function scoreCandidate(candidate, queryTitle, queryArtist, targetDurationSec, targetAlbum = '', targetLanguage = '') {
   const rawCandTitle = candidate.trackName || candidate.name || '';
-  const candTitle = normalizeText(rawCandTitle);
-  const candArtist = normalizeText(candidate.artistName || '');
+  const candTitle = normalizeText(cleanTrackTitle(rawCandTitle));
+  const rawCandNormTitle = normalizeText(rawCandTitle);
+  const candArtist = normalizeArtistName(candidate.artistName || '');
   const candAlbum = normalizeText(candidate.albumName || '');
   const normQueryTitle = normalizeText(queryTitle);
   const cleanQueryTitle = normalizeText(cleanTrackTitle(queryTitle));
@@ -308,43 +316,44 @@ function scoreCandidate(candidate, queryTitle, queryArtist, targetDurationSec, t
 
   let score = 0;
 
-  // 1. Strict Title Verification
-  if (!candTitle || (!normQueryTitle && !cleanQueryTitle)) return -999;
+  // 1. Strict Title Verification (exact match or exact same word-set only — NEVER fuzzy partial-word matches!)
+  if ((!candTitle && !rawCandNormTitle) || (!normQueryTitle && !cleanQueryTitle)) return -999;
 
-  if (candTitle === normQueryTitle || candTitle === cleanQueryTitle) {
+  if (
+    rawCandNormTitle === normQueryTitle ||
+    candTitle === cleanQueryTitle ||
+    rawCandNormTitle === cleanQueryTitle ||
+    candTitle === normQueryTitle
+  ) {
     score += 100;
   } else {
-    const queryWords = tokenize(cleanQueryTitle);
-    const candWords = tokenize(candTitle);
-    const overlap = computeTokenOverlap(queryWords, candWords);
-    const sameSingleBase =
+    const queryWords = tokenize(cleanQueryTitle).sort();
+    const candWords = tokenize(candTitle).sort();
+    const sameWordSet =
       queryWords.length >= 2 &&
-      candWords.length >= 2 &&
-      (candTitle === cleanQueryTitle || overlap >= 0.75);
-    if (sameSingleBase) {
-      score += Math.round(overlap * 70);
-    } else if (queryWords.length >= 2 && overlap >= 0.65) {
-      score += Math.round(overlap * 55);
+      queryWords.length === candWords.length &&
+      queryWords.every((w, i) => w === candWords[i]);
+    if (sameWordSet) {
+      // Allow exact word reordering (e.g. "Raataan Lambiyan" <-> "Lambiyan Raataan"), reject missing/extra/different words!
+      score += 85;
     } else {
       return -999;
     }
   }
 
-  // 2. Strict Artist Verification (exact artist tokens — blocks "Ananya" matching "Ananya Sharma" or empty artists)
-  if (artistTokens.length > 0) {
-    if (!candArtist) return -999;
-    const candArtistTokens = extractAllArtistTokens(candidate.artistName || '');
-    const matchedArtists = artistTokens.filter(tok => {
-      if (tok.length < 2) return false;
-      if (candArtist === tok) return true;
-      return candArtistTokens.some(ct => ct === tok);
-    });
-    if (matchedArtists.length === 0) {
-      return -999;
-    }
-    const exactPrimary = candArtistTokens[0] && artistTokens[0] && candArtistTokens[0] === artistTokens[0];
-    score += (exactPrimary ? 60 : 40) + Math.min(20, (matchedArtists.length - 1) * 10);
+  // 2. Strict Artist Verification (require query artist AND exact artist token match — NEVER guess arbitrary artists!)
+  if (artistTokens.length === 0 || !candArtist) return -999;
+  const candArtistTokens = extractAllArtistTokens(candidate.artistName || '');
+  const matchedArtists = artistTokens.filter(tok => {
+    if (tok.length < 2) return false;
+    if (candArtist === tok) return true;
+    return candArtistTokens.some(ct => ct === tok);
+  });
+  if (matchedArtists.length === 0) {
+    return -999;
   }
+  const exactPrimary = candArtistTokens[0] && artistTokens[0] && candArtistTokens[0] === artistTokens[0];
+  score += (exactPrimary ? 60 : 40) + Math.min(20, (matchedArtists.length - 1) * 10);
 
   // 3. Unicode Script & Language Verification (immune to mislabeled LRCLIB album names!)
   if (expectedScript && candScript !== 'unknown') {
@@ -364,7 +373,7 @@ function scoreCandidate(candidate, queryTitle, queryArtist, targetDurationSec, t
     }
   }
 
-  // 4. Version / Edition Accuracy (live, remix, acoustic, cover, instrumental, slowed, reprise, etc.)
+  // 4. Hard Version / Edition Accuracy (reject unrequested remix/live/acoustic/cover/instrumental/slowed/etc.)
   const reqTags = extractVersionTags(queryTitle);
   const candTags = extractVersionTags(`${rawCandTitle} ${candidate.albumName || ''}`);
   if (candidate.instrumental) candTags.add('instrumental');
@@ -373,12 +382,12 @@ function scoreCandidate(candidate, queryTitle, queryArtist, targetDurationSec, t
     if (reqTags.has(tag)) {
       score += 25;
     } else {
-      score -= tag === 'instrumental' ? 140 : 85;
+      return -999; // Never substitute a remix, live, cover, slowed, or instrumental cut for the requested version!
     }
   }
   for (const tag of reqTags) {
     if (!candTags.has(tag)) {
-      score -= tag === 'instrumental' ? 100 : 60;
+      return -999; // Never substitute the original for a specifically requested remix/live/cover/instrumental cut!
     }
   }
 
@@ -391,15 +400,14 @@ function scoreCandidate(candidate, queryTitle, queryArtist, targetDurationSec, t
     }
   }
 
-  // 6. Duration Closeness Verification
+  // 6. Strict Duration Closeness Verification (reject tracks more than 35s off from known duration!)
   if (targetDurationSec && targetDurationSec > 20 && candidate.duration) {
     const diff = Math.abs(candidate.duration - targetDurationSec);
+    if (diff > 35) return -999;
     if (diff <= 3) score += 60;
     else if (diff <= 7) score += 40;
     else if (diff <= 15) score += 15;
-    else if (diff <= 30) score -= 10;
-    else if (diff <= 60) score -= 45;
-    else score -= 120;
+    else score -= 15;
   }
 
   // 7. Lyrics Availability Tie-Breaker (capped so it can NEVER override artist/script/version/duration)
