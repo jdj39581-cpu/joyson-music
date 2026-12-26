@@ -15,7 +15,12 @@ const {
   clearLyricsCache,
   getCacheStats
 } = require('../lyricsService');
-const { importSpotifyPlaylist } = require('../spotify');
+const {
+  importSpotifyPlaylist,
+  clearSpotifyPlaylistCache,
+  parseCsvRow,
+  parseManualPlaylistImport
+} = require('../spotify');
 const { searchUniversalMusicCatalog, analyzeMoodAndRecommend } = require('../moodService');
 const app = require('../index');
 
@@ -980,4 +985,220 @@ test('Enhanced LRC word timestamps: preserves genuine word tags, never fabricate
   assert.ok(playerSrc.includes('lastReportedTimeRef.current = clamped'));
   assert.ok(playerSrc.includes('setSeekRevision'));
   assert.ok(!playerSrc.includes('Math.min(duration || 300, time)'));
+});
+
+test('Option A: Spotify public import bounded TTL cache, 429 Retry-After, unavailable/unknown counts, order & duplicates preserved', async (t) => {
+  const origAdapter = axios.defaults.adapter;
+  const resolvedOrigAdapter = typeof origAdapter === 'function' ? origAdapter : axios.getAdapter(origAdapter);
+  clearSpotifyPlaylistCache();
+
+  let embedFetches = 0;
+  let rateLimitMode = false;
+
+  axios.defaults.adapter = async (config) => {
+    const url = String(config.url || '');
+
+    if (url.startsWith('https://itunes.apple.com/search')) {
+      return { data: { results: [] }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+
+    const idCache = 'ffffffffffffffffffffff';
+    if (url.includes('oembed') && url.includes(idCache)) {
+      return { data: { title: 'Cached Mix', thumbnail_url: 'https://i.scdn.co/image/cached' }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${idCache}`) {
+      embedFetches++;
+      const payload = {
+        props: {
+          pageProps: {
+            state: {
+              data: {
+                entity: {
+                  name: 'Cached Mix',
+                  description: 'Order & unavailable test',
+                  visualIdentity: { image: [{ url: 'https://i.scdn.co/image/cached' }] },
+                  trackList: [
+                    { uri: 'spotify:track:t1', title: 'Alpha', subtitle: 'Artist A', duration: 180000, isPlayable: true },
+                    { uri: 'spotify:track:t2', title: 'Beta', subtitle: 'Artist B', duration: 0, isPlayable: false },
+                    { uri: 'spotify:track:t1', title: 'Alpha', subtitle: 'Artist A', duration: 180000, isPlayable: true }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      };
+      return {
+        data: `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(payload)}</script></html>`,
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      };
+    }
+
+    const id429 = 'gggggggggggggggggggggg';
+    if (rateLimitMode && url.includes(id429)) {
+      const err = new Error('Too Many Requests');
+      err.response = { status: 429, headers: { 'retry-after': '12' }, data: {} };
+      throw err;
+    }
+
+    const id150 = 'hhhhhhhhhhhhhhhhhhhhhh';
+    if (url.includes('oembed') && url.includes(id150)) {
+      return { data: { title: 'Big 150 Mix', thumbnail_url: 'https://i.scdn.co/image/150' }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${id150}`) {
+      return { data: makeEmbedHtml('Big 150 Mix', 100), status: 200, statusText: 'OK', headers: {}, config };
+    }
+    if (url === `https://open.spotify.com/playlist/${id150}`) {
+      return {
+        data: '<html><head><meta property="og:description" content="Playlist · User · 150 songs · 8 hr" /></head></html>',
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      };
+    }
+
+    return resolvedOrigAdapter(config);
+  };
+
+  t.after(() => {
+    axios.defaults.adapter = origAdapter;
+    clearSpotifyPlaylistCache();
+  });
+
+  // 1. Order, duplicates, unavailable & unknown duration counts + TTL cache hit
+  const first = await importSpotifyPlaylist('https://open.spotify.com/playlist/ffffffffffffffffffffff');
+  assert.equal(embedFetches, 1);
+  assert.deepEqual(first.tracks.map(tr => tr.title), ['Alpha', 'Beta', 'Alpha']);
+  assert.equal(first.importedCount, 3);
+  assert.equal(first.duplicateCount, 1);
+  assert.equal(first.unavailableCount, 1);
+  assert.equal(first.unknownDurationCount, 1);
+  assert.equal(first.tracks[1].unavailable, true);
+  assert.equal(first.unknownTrackCount, null);
+
+  const second = await importSpotifyPlaylist('https://open.spotify.com/playlist/ffffffffffffffffffffff');
+  assert.equal(embedFetches, 1, 'Non-truncated playlist should be served from bounded TTL cache');
+  assert.equal(second.importedCount, 3);
+
+  clearSpotifyPlaylistCache();
+  await importSpotifyPlaylist('https://open.spotify.com/playlist/ffffffffffffffffffffff');
+  assert.equal(embedFetches, 2, 'clearSpotifyPlaylistCache must invalidate cached entry');
+
+  // 2. Truncated 150-track playlist reports honest unknownTrackCount = 50 & is NOT cached permanently
+  const pl150 = await importSpotifyPlaylist('https://open.spotify.com/playlist/hhhhhhhhhhhhhhhhhhhhhh');
+  assert.equal(pl150.importedCount, 100);
+  assert.equal(pl150.sourceTrackCount, 150);
+  assert.equal(pl150.unknownTrackCount, 50);
+  assert.equal(pl150.isTruncated, true);
+  assert.ok(pl150.notice && pl150.notice.includes('100 of 150'));
+
+  // 3. 429 Retry-After propagates SPOTIFY_RATE_LIMITED with statusCode 429
+  rateLimitMode = true;
+  await assert.rejects(
+    () => importSpotifyPlaylist('https://open.spotify.com/playlist/gggggggggggggggggggggg'),
+    (err) => err.code === 'SPOTIFY_RATE_LIMITED' && err.statusCode === 429 && err.retryAfter === 12
+  );
+});
+
+test('Option D: CSV & text playlist import (500+ tracks, RFC-4180 quotes, duplicates/order preserved, malformed rows, zero fake Spotify IDs, API route & UI)', async (t) => {
+  // 1. RFC-4180 CSV parser unit checks
+  const quoted = parseCsvRow('"Hello, World","Artist ""A"", B",My Album,215000');
+  assert.equal(quoted.unclosedQuote, false);
+  assert.deepEqual(quoted.cols, ['Hello, World', 'Artist "A", B', 'My Album', '215000']);
+  const broken = parseCsvRow('"Unclosed Quote,Artist');
+  assert.equal(broken.unclosedQuote, true);
+
+  // 2. Exportify-style CSV with quoted commas, semicolons, duplicates & malformed rows
+  const csvContent = [
+    'Track Name,Artist Name(s),Album Name,Duration (ms)',
+    '"Kesariya, From ""Brahmastra""",Pritam;Arijit Singh,Brahmastra,268000',
+    'Sanam Re,"Mithoon, Arijit Singh",Sanam Re,308000',
+    'Sanam Re,"Mithoon, Arijit Singh",Sanam Re,308000',
+    '"Unclosed row,Oops',
+    'OnlyTitle,',
+    ',OnlyArtist'
+  ].join('\n');
+
+  const csvResult = parseManualPlaylistImport({ content: csvContent, name: 'Exportify Mix' });
+  assert.equal(csvResult.format, 'csv');
+  assert.equal(csvResult.playlist.importedCount, 3);
+  assert.equal(csvResult.playlist.duplicateCount, 1);
+  assert.equal(csvResult.skippedCount, 3);
+  assert.equal(csvResult.skippedRows.length, 3);
+  assert.equal(csvResult.skippedRows[0].rowNumber, 5);
+  assert.equal(csvResult.playlist.tracks[0].title, 'Kesariya, From "Brahmastra"');
+  assert.equal(csvResult.playlist.tracks[0].artist, 'Pritam, Arijit Singh');
+  assert.equal(csvResult.playlist.tracks[0].duration, '4:28');
+  assert.deepEqual(csvResult.playlist.tracks.map(tr => tr.title), [
+    'Kesariya, From "Brahmastra"',
+    'Sanam Re',
+    'Sanam Re'
+  ]);
+  assert.equal(csvResult.playlist.spotifyVerified, false);
+  assert.equal(csvResult.playlist.isSpotify, false);
+  for (const tr of csvResult.playlist.tracks) {
+    assert.equal(tr.id, null);
+    assert.equal(tr.uri, null);
+    assert.equal(tr.spotifyUri, null);
+    assert.equal(tr.spotifyUrl, null);
+    assert.equal(tr.spotifyVerified, false);
+    assert.equal(tr.isSpotify, false);
+  }
+
+  // 3. Plain text format supporting 520 tracks, en/em dashes, order & intentional duplicates
+  const textLines = [];
+  for (let i = 1; i <= 519; i++) {
+    const sep = i % 3 === 0 ? '–' : i % 3 === 1 ? '-' : '—';
+    textLines.push(`${i}. Song ${i} ${sep} Artist ${i}`);
+  }
+  textLines.push('Song 1 - Artist 1'); // intentional duplicate #520
+  textLines.push('Malformed line without artist separator');
+  const textRes = parseManualPlaylistImport({ content: textLines.join('\n'), name: 'Mega 520' });
+  assert.equal(textRes.format, 'text');
+  assert.equal(textRes.playlist.importedCount, 520);
+  assert.equal(textRes.playlist.duplicateCount, 1);
+  assert.equal(textRes.skippedCount, 1);
+  assert.equal(textRes.playlist.unknownDurationCount, 520);
+  assert.equal(textRes.playlist.tracks[0].title, 'Song 1');
+  assert.equal(textRes.playlist.tracks[519].title, 'Song 1');
+  assert.equal(textRes.playlist.spotifyVerified, false);
+
+  // 4. POST /api/playlists/import-text integration test
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  const badRes = await fetch(`http://127.0.0.1:${port}/api/playlists/import-text`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: '   ' })
+  });
+  assert.equal(badRes.status, 400);
+
+  const okRes = await fetch(`http://127.0.0.1:${port}/api/playlists/import-text`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'API Import Test', content: 'Track A - Artist 1\nTrack B - Artist 2\nbad row' })
+  });
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json();
+  assert.equal(okBody.format, 'text');
+  assert.equal(okBody.playlist.importedCount, 2);
+  assert.equal(okBody.skippedCount, 1);
+  assert.equal(okBody.playlist.spotifyVerified, false);
+  assert.equal(okBody.playlist.tracks[0].id, null);
+
+  // 5. UI static check confirming tabs, file upload, preview before import & honest messaging
+  const appSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/App.jsx'), 'utf8');
+  assert.ok(appSrc.includes('CSV / Text (500+)'));
+  assert.ok(appSrc.includes('/api/playlists/import-text'));
+  assert.ok(appSrc.includes('Preview Tracks'));
+  assert.ok(appSrc.includes('not Spotify-verified'));
+  assert.ok(appSrc.includes('accept=".csv,.tsv,.txt,text/csv,text/plain"'));
+  assert.ok(appSrc.includes('handleConfirmManualImport'));
 });

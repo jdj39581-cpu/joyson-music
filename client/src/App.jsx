@@ -28,7 +28,9 @@ import {
   Play,
   Loader2,
   User,
-  Shuffle
+  Shuffle,
+  Upload,
+  FileText
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 
@@ -141,11 +143,18 @@ export default function App() {
   const [autoShowLyrics, setAutoShowLyrics] = useState(true);
   const [moodInputText, setMoodInputText] = useState("");
 
-  // Public Spotify Playlist URL Importer State (No OAuth or Premium required)
+  // Public Spotify Playlist URL + CSV/Text Importer State (No OAuth or Premium required)
   const [showSpotifyModal, setShowSpotifyModal] = useState(false);
+  const [importModalTab, setImportModalTab] = useState("spotify"); // "spotify" | "manual"
   const [spotifyImportUrl, setSpotifyImportUrl] = useState("");
   const [importingSpotify, setImportingSpotify] = useState(false);
   const [spotifyImportError, setSpotifyImportError] = useState(null);
+  const [spotifyImportSummary, setSpotifyImportSummary] = useState(null);
+  const [manualImportName, setManualImportName] = useState("");
+  const [manualImportContent, setManualImportContent] = useState("");
+  const [manualImportPreview, setManualImportPreview] = useState(null);
+  const [manualImportLoading, setManualImportLoading] = useState(false);
+  const [manualImportError, setManualImportError] = useState(null);
 
   const refreshAuthSession = async () => {
     try {
@@ -256,6 +265,18 @@ export default function App() {
           const updated = [data.playlist, ...userPlaylists.filter(p => p.id !== data.playlist.id)];
           saveUserPlaylists(updated);
         }
+        setSpotifyImportSummary({
+          title: data.playlist.title,
+          importedCount: data.playlist.importedCount ?? data.playlist.tracks?.length ?? 0,
+          sourceTrackCount: data.playlist.sourceTrackCount ?? null,
+          unavailableCount: data.playlist.unavailableCount ?? 0,
+          unknownTrackCount: data.playlist.unknownTrackCount ?? null,
+          unknownDurationCount: data.playlist.unknownDurationCount ?? 0,
+          duplicateCount: data.playlist.duplicateCount ?? 0,
+          isTruncated: Boolean(data.playlist.isTruncated),
+          notice: data.playlist.notice || null,
+          isManual: false
+        });
         setSpotifyImportUrl("");
         setShowSpotifyModal(false);
         handleSelectCustomPlaylist(data.playlist);
@@ -265,6 +286,89 @@ export default function App() {
     } finally {
       setImportingSpotify(false);
     }
+  };
+
+  const handleManualFileUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const baseName = file.name.replace(/\.(csv|tsv|txt)$/i, "").trim();
+    if (!manualImportName.trim() && baseName) {
+      setManualImportName(baseName);
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === "string" ? reader.result : "";
+      setManualImportContent(text);
+      setManualImportPreview(null);
+      setManualImportError(null);
+    };
+    reader.onerror = () => {
+      setManualImportError("Could not read the selected file. Please try again.");
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const handlePreviewManualImport = async (e) => {
+    e?.preventDefault();
+    if (!manualImportContent.trim() || manualImportLoading) return;
+
+    setManualImportLoading(true);
+    setManualImportError(null);
+    setManualImportPreview(null);
+
+    try {
+      const res = await fetch("/api/playlists/import-text", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: manualImportContent,
+          name: manualImportName.trim() || "Imported Playlist",
+          format: "auto"
+        })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Could not parse the playlist text or CSV file.");
+      }
+
+      setManualImportPreview(data);
+    } catch (err) {
+      setManualImportError(err.message || "Could not parse the playlist text or CSV file.");
+    } finally {
+      setManualImportLoading(false);
+    }
+  };
+
+  const handleConfirmManualImport = () => {
+    const pl = manualImportPreview?.playlist;
+    if (!pl || !Array.isArray(pl.tracks) || pl.tracks.length === 0) {
+      setManualImportError("No valid tracks to import. Fix the input and preview again.");
+      return;
+    }
+
+    const updated = [pl, ...userPlaylists.filter(p => p.id !== pl.id)];
+    saveUserPlaylists(updated);
+    setSpotifyImportSummary({
+      title: pl.title,
+      importedCount: pl.importedCount ?? pl.tracks.length,
+      sourceTrackCount: pl.sourceTrackCount ?? pl.tracks.length,
+      unavailableCount: pl.unavailableCount ?? 0,
+      unknownTrackCount: null,
+      unknownDurationCount: pl.unknownDurationCount ?? 0,
+      duplicateCount: pl.duplicateCount ?? 0,
+      skippedCount: manualImportPreview.skippedCount ?? 0,
+      isTruncated: false,
+      notice: pl.notice || "Imported from CSV/Text. Tracks are not Spotify-verified.",
+      isManual: true
+    });
+    setManualImportName("");
+    setManualImportContent("");
+    setManualImportPreview(null);
+    setManualImportError(null);
+    setShowSpotifyModal(false);
+    handleSelectCustomPlaylist(pl);
   };
 
   // Universal Live Search + Spotify Catalog Search State
@@ -640,17 +744,23 @@ export default function App() {
         onUpdatePreferences={handleUpdatePreferences}
       />
 
-      {/* Import Public Spotify Playlist Modal (No Spotify Login or Premium Required) */}
+      {/* Import Public Spotify Playlist / CSV & Text Modal (No Spotify Login or Premium Required) */}
       {showSpotifyModal && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-200">
-          <div className="bg-[#0d1424] border border-cyan-500/25 rounded-3xl p-5 sm:p-6 max-w-lg w-full max-h-[90vh] overflow-y-auto scrollbar-thin shadow-2xl space-y-4 relative">
+          <div className="bg-[#0d1424] border border-cyan-500/25 rounded-3xl p-5 sm:p-6 max-w-xl w-full max-h-[90vh] overflow-y-auto scrollbar-thin shadow-2xl space-y-4 relative">
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-full bg-gradient-to-br from-cyan-400 to-[#1ed760] text-slate-950 flex items-center justify-center shadow-lg flex-shrink-0">
-                  <SpotifyIcon className="w-4 h-4 fill-slate-950" />
+                  {importModalTab === "manual" ? (
+                    <FileText className="w-4 h-4 text-slate-950" />
+                  ) : (
+                    <SpotifyIcon className="w-4 h-4 fill-slate-950" />
+                  )}
                 </div>
                 <div>
-                  <h3 className="text-base font-extrabold text-white">Import Public Spotify Playlist</h3>
+                  <h3 className="text-base font-extrabold text-white">
+                    {importModalTab === "manual" ? "Import Full Playlist (CSV / Text)" : "Import Public Spotify Playlist"}
+                  </h3>
                   <p className="text-[11px] text-slate-400">No Spotify login or Premium subscription required</p>
                 </div>
               </div>
@@ -662,83 +772,260 @@ export default function App() {
               </button>
             </div>
 
-            <div className="p-4 bg-white/5 rounded-2xl border border-cyan-500/25 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
-                  <span>Public Playlist Link Importer</span>
-                </span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 font-bold border border-cyan-400/30">
-                  No Login Needed
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-300 leading-relaxed">
-                Paste any public Spotify playlist URL. AuraBeat reads permitted public metadata (oEmbed &amp; public embed preview) without asking for your Spotify account. Private playlists or restricted tracks cannot be retrieved.
-              </p>
+            {/* Option A / Option D Tabs */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#070b14] rounded-2xl border border-white/10">
+              <button
+                type="button"
+                onClick={() => setImportModalTab("spotify")}
+                className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                  importModalTab === "spotify"
+                    ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/40"
+                    : "text-slate-400 hover:text-white border border-transparent"
+                }`}
+              >
+                <SpotifyIcon className="w-3.5 h-3.5 fill-current" />
+                <span>Spotify Link</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportModalTab("manual")}
+                className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
+                  importModalTab === "manual"
+                    ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/40"
+                    : "text-slate-400 hover:text-white border border-transparent"
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>CSV / Text (500+)</span>
+              </button>
+            </div>
 
-              <form onSubmit={handleImportSpotifyPlaylist} className="space-y-3">
-                <input
-                  type="text"
-                  value={spotifyImportUrl}
-                  onChange={(e) => {
-                    setSpotifyImportUrl(e.target.value);
-                    if (spotifyImportError) setSpotifyImportError(null);
-                  }}
-                  placeholder="https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
-                  className="w-full px-3.5 py-2.5 bg-[#070b14] border border-white/15 focus:border-cyan-400 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none transition-all"
-                />
+            {importModalTab === "spotify" ? (
+              <div className="p-4 bg-white/5 rounded-2xl border border-cyan-500/25 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
+                    <span>Public Playlist Link Importer</span>
+                  </span>
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 font-bold border border-cyan-400/30">
+                    Up to 100 tracks
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  Paste any public Spotify playlist URL. AuraBeat reads permitted public metadata (oEmbed &amp; public embed preview) without asking for your Spotify account. Spotify&apos;s public embed may limit playlists to 100 tracks—for 150, 200, or 500+ tracks, use the <button type="button" onClick={() => setImportModalTab("manual")} className="text-cyan-300 underline font-semibold hover:text-cyan-200">CSV / Text tab</button>.
+                </p>
 
-                {spotifyImportError && (
-                  <div className="p-2.5 bg-red-950/60 border border-red-800/70 rounded-xl text-xs text-red-200 flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
-                    <span>{spotifyImportError}</span>
-                  </div>
-                )}
+                <form onSubmit={handleImportSpotifyPlaylist} className="space-y-3">
+                  <input
+                    type="text"
+                    value={spotifyImportUrl}
+                    onChange={(e) => {
+                      setSpotifyImportUrl(e.target.value);
+                      if (spotifyImportError) setSpotifyImportError(null);
+                    }}
+                    placeholder="https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+                    className="w-full px-3.5 py-2.5 bg-[#070b14] border border-white/15 focus:border-cyan-400 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none transition-all"
+                  />
 
-                <button
-                  type="submit"
-                  disabled={importingSpotify || !spotifyImportUrl.trim()}
-                  className="w-full py-2.5 px-4 bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 disabled:opacity-50 text-slate-950 font-extrabold rounded-full text-xs flex items-center justify-center gap-2 shadow-md transition-all"
-                >
-                  {importingSpotify ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
-                      <span>Importing Public Playlist...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Plus className="w-4 h-4 text-slate-950 stroke-[3]" />
-                      <span>Import Playlist to Library</span>
-                    </>
+                  {spotifyImportError && (
+                    <div className="p-2.5 bg-red-950/60 border border-red-800/70 rounded-xl text-xs text-red-200 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
+                      <span>{spotifyImportError}</span>
+                    </div>
                   )}
-                </button>
-              </form>
 
-              <div className="pt-2 border-t border-white/10 space-y-1.5">
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Try 1-click public playlists:</span>
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { name: "🔥 Today's Top Hits", url: "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M" },
-                    { name: "🌍 Global Top 50", url: "https://open.spotify.com/playlist/37i9dQZEVXbMDoHDwVN2tF" },
-                    { name: "🇮🇳 Bollywood Hits", url: "https://open.spotify.com/playlist/37i9dQZF1DX0XUfTFmNBRM" },
-                    { name: "🟡 Kannada Mass", url: "https://open.spotify.com/playlist/37i9dQZF1DX6Thddij2336" }
-                  ].map((preset, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      disabled={importingSpotify}
-                      onClick={() => {
-                        setSpotifyImportUrl(preset.url);
-                        handleImportSpotifyPlaylist(null, preset.url);
-                      }}
-                      className="px-2.5 py-1 bg-[#0b101d] hover:bg-cyan-500/15 border border-white/10 hover:border-cyan-400/50 rounded-full text-[11px] font-bold text-white transition-all disabled:opacity-50"
-                    >
-                      {preset.name}
-                    </button>
-                  ))}
+                  <button
+                    type="submit"
+                    disabled={importingSpotify || !spotifyImportUrl.trim()}
+                    className="w-full py-2.5 px-4 bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 disabled:opacity-50 text-slate-950 font-extrabold rounded-full text-xs flex items-center justify-center gap-2 shadow-md transition-all"
+                  >
+                    {importingSpotify ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
+                        <span>Importing Public Playlist...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="w-4 h-4 text-slate-950 stroke-[3]" />
+                        <span>Import Playlist to Library</span>
+                      </>
+                    )}
+                  </button>
+                </form>
+
+                <div className="pt-2 border-t border-white/10 space-y-1.5">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Try 1-click public playlists:</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { name: "🔥 Today's Top Hits", url: "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M" },
+                      { name: "🌍 Global Top 50", url: "https://open.spotify.com/playlist/37i9dQZEVXbMDoHDwVN2tF" },
+                      { name: "🇮🇳 Bollywood Hits", url: "https://open.spotify.com/playlist/37i9dQZF1DX0XUfTFmNBRM" },
+                      { name: "🟡 Kannada Mass", url: "https://open.spotify.com/playlist/37i9dQZF1DX6Thddij2336" }
+                    ].map((preset, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        disabled={importingSpotify}
+                        onClick={() => {
+                          setSpotifyImportUrl(preset.url);
+                          handleImportSpotifyPlaylist(null, preset.url);
+                        }}
+                        className="px-2.5 py-1 bg-[#0b101d] hover:bg-cyan-500/15 border border-white/10 hover:border-cyan-400/50 rounded-full text-[11px] font-bold text-white transition-all disabled:opacity-50"
+                      >
+                        {preset.name}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
+            ) : (
+              <div className="p-4 bg-white/5 rounded-2xl border border-cyan-500/25 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
+                    <Upload className="w-3.5 h-3.5 text-cyan-300" />
+                    <span>CSV / Text Playlist Importer</span>
+                  </span>
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 font-bold border border-cyan-400/30">
+                    500+ tracks supported
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  Upload a playlist <code className="text-cyan-300">.csv</code> (including Exportify format) or <code className="text-cyan-300">.txt</code> file, or paste one song per line in <code className="text-cyan-300">Song Title - Artist</code> format. Original order and intentional duplicates are preserved. Imported tracks are <strong className="text-amber-300">not Spotify-verified</strong>.
+                </p>
+
+                <form onSubmit={handlePreviewManualImport} className="space-y-3">
+                  <div className="grid sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={manualImportName}
+                      onChange={(e) => setManualImportName(e.target.value)}
+                      placeholder="Playlist name (e.g. My Full Mix)"
+                      className="w-full px-3.5 py-2 bg-[#070b14] border border-white/15 focus:border-cyan-400 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none transition-all"
+                    />
+                    <label className="w-full px-3.5 py-2 bg-[#070b14] hover:bg-cyan-500/10 border border-dashed border-cyan-400/40 rounded-xl text-xs text-cyan-200 font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Upload .csv / .txt file</span>
+                      <input
+                        type="file"
+                        accept=".csv,.tsv,.txt,text/csv,text/plain"
+                        onChange={handleManualFileUpload}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  <textarea
+                    rows={5}
+                    value={manualImportContent}
+                    onChange={(e) => {
+                      setManualImportContent(e.target.value);
+                      if (manualImportPreview) setManualImportPreview(null);
+                      if (manualImportError) setManualImportError(null);
+                    }}
+                    placeholder={"Sanam Re - Mithoon, Arijit Singh\nKesariya - Pritam, Arijit Singh\nBeliever - Imagine Dragons\n\nOr paste CSV rows with Track Name, Artist Name(s)"}
+                    className="w-full px-3.5 py-2.5 bg-[#070b14] border border-white/15 focus:border-cyan-400 rounded-xl text-xs text-white placeholder-slate-500 font-mono focus:outline-none transition-all"
+                  />
+
+                  {manualImportError && (
+                    <div className="p-2.5 bg-red-950/60 border border-red-800/70 rounded-xl text-xs text-red-200 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
+                      <span>{manualImportError}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={manualImportLoading || !manualImportContent.trim()}
+                    className="w-full py-2.5 px-4 bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white font-bold rounded-full text-xs flex items-center justify-center gap-2 border border-white/15 transition-all"
+                  >
+                    {manualImportLoading ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Validating &amp; Building Preview...</span>
+                      </>
+                    ) : (
+                      <>
+                        <FileText className="w-4 h-4 text-cyan-300" />
+                        <span>Preview Tracks</span>
+                      </>
+                    )}
+                  </button>
+                </form>
+
+                {manualImportPreview?.playlist && (
+                  <div className="pt-3 border-t border-white/10 space-y-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-center">
+                      <div className="p-2 rounded-xl bg-[#070b14] border border-emerald-500/30">
+                        <div className="text-sm font-extrabold text-emerald-300">{manualImportPreview.playlist.importedCount}</div>
+                        <div className="text-[10px] text-slate-400">Valid tracks</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-[#070b14] border border-cyan-500/25">
+                        <div className="text-sm font-extrabold text-cyan-300">{manualImportPreview.playlist.duplicateCount}</div>
+                        <div className="text-[10px] text-slate-400">Duplicates kept</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-[#070b14] border border-amber-500/30">
+                        <div className="text-sm font-extrabold text-amber-300">{manualImportPreview.skippedCount || 0}</div>
+                        <div className="text-[10px] text-slate-400">Skipped rows</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-[#070b14] border border-white/15">
+                        <div className="text-sm font-extrabold text-slate-200">{manualImportPreview.playlist.unknownDurationCount || 0}</div>
+                        <div className="text-[10px] text-slate-400">No duration</div>
+                      </div>
+                    </div>
+
+                    <div className="p-2 rounded-xl bg-amber-950/35 border border-amber-500/30 text-[11px] text-amber-200">
+                      Format detected: <strong className="uppercase">{manualImportPreview.format}</strong>. Tracks are <strong>not Spotify-verified</strong> and have no Spotify IDs. AuraBeat will resolve playback from supported sources when you play each song.
+                    </div>
+
+                    {manualImportPreview.playlist.tracks.length > 0 && (
+                      <div className="bg-[#070b14] border border-white/10 rounded-xl overflow-hidden">
+                        <div className="px-3 py-1.5 bg-white/5 text-[10px] font-bold text-slate-300 flex justify-between">
+                          <span>Preview (showing first {Math.min(25, manualImportPreview.playlist.tracks.length)} of {manualImportPreview.playlist.tracks.length})</span>
+                          <span>Order preserved</span>
+                        </div>
+                        <div className="max-h-40 overflow-y-auto scrollbar-thin divide-y divide-white/5">
+                          {manualImportPreview.playlist.tracks.slice(0, 25).map((t, idx) => (
+                            <div key={idx} className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                              <div className="truncate min-w-0">
+                                <span className="text-slate-500 mr-2 font-mono">{idx + 1}.</span>
+                                <span className="text-white font-semibold">{t.title}</span>
+                                <span className="text-slate-400"> — {t.artist}</span>
+                              </div>
+                              <span className="text-[10px] text-slate-500 flex-shrink-0 font-mono">{t.duration || "--:--"}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {Array.isArray(manualImportPreview.skippedRows) && manualImportPreview.skippedRows.length > 0 && (
+                      <details className="bg-red-950/25 border border-red-500/30 rounded-xl p-2.5 text-[11px] text-red-200">
+                        <summary className="cursor-pointer font-bold">
+                          View {manualImportPreview.skippedCount} skipped malformed row{manualImportPreview.skippedCount === 1 ? "" : "s"}
+                        </summary>
+                        <div className="mt-2 max-h-28 overflow-y-auto scrollbar-thin space-y-1 font-mono text-[10px]">
+                          {manualImportPreview.skippedRows.map((row, idx) => (
+                            <div key={idx} className="text-red-200/90">
+                              Row {row.rowNumber}: {row.reason} {row.raw ? `("${row.raw}")` : ""}
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleConfirmManualImport}
+                      disabled={manualImportPreview.playlist.tracks.length === 0}
+                      className="w-full py-2.5 px-4 bg-gradient-to-r from-[#1ed760] to-cyan-400 hover:brightness-110 disabled:opacity-50 text-slate-950 font-extrabold rounded-full text-xs flex items-center justify-center gap-2 shadow-md transition-all"
+                    >
+                      <Plus className="w-4 h-4 text-slate-950 stroke-[3]" />
+                      <span>Import {manualImportPreview.playlist.tracks.length} Tracks to Library</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             <p className="text-[11px] text-slate-400 text-center">
               AuraBeat plays supported audio independently with real-time synced lyrics, AI mood mixes, and full player controls—no Spotify Premium needed.
@@ -1152,6 +1439,70 @@ export default function App() {
               </button>
             </div>
           </header>
+
+          {spotifyImportSummary && (
+            <div className="mx-3 sm:mx-6 mt-3 p-3 rounded-2xl bg-[#0d1629] border border-cyan-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-200 flex-shrink-0">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="font-bold text-white truncate max-w-[260px]">{spotifyImportSummary.title}</span>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 text-[10px] font-bold">
+                    {spotifyImportSummary.importedCount} imported
+                    {spotifyImportSummary.sourceTrackCount ? ` of ${spotifyImportSummary.sourceTrackCount}` : ""}
+                  </span>
+                  {spotifyImportSummary.unavailableCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-400/30 text-[10px] font-bold">
+                      {spotifyImportSummary.unavailableCount} unavailable
+                    </span>
+                  )}
+                  {spotifyImportSummary.unknownTrackCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/30 text-[10px] font-bold">
+                      {spotifyImportSummary.unknownTrackCount} not returned
+                    </span>
+                  )}
+                  {spotifyImportSummary.skippedCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/30 text-[10px] font-bold">
+                      {spotifyImportSummary.skippedCount} skipped
+                    </span>
+                  )}
+                  {spotifyImportSummary.duplicateCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 border border-cyan-400/30 text-[10px] font-bold">
+                      {spotifyImportSummary.duplicateCount} duplicate{spotifyImportSummary.duplicateCount === 1 ? "" : "s"} kept
+                    </span>
+                  )}
+                  {spotifyImportSummary.unknownDurationCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-white/10 text-slate-300 border border-white/15 text-[10px] font-bold">
+                      {spotifyImportSummary.unknownDurationCount} unknown duration
+                    </span>
+                  )}
+                </div>
+                {spotifyImportSummary.notice && (
+                  <p className="text-[11px] text-amber-200/90 leading-snug">{spotifyImportSummary.notice}</p>
+                )}
+              </div>
+              <div className="flex items-center gap-2 flex-shrink-0">
+                {spotifyImportSummary.isTruncated && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImportModalTab("manual");
+                      setShowSpotifyModal(true);
+                    }}
+                    className="px-3 py-1.5 rounded-full bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/40 text-[11px] font-bold whitespace-nowrap transition-all"
+                  >
+                    Import full CSV / Text
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSpotifyImportSummary(null)}
+                  className="p-1 text-slate-400 hover:text-white bg-white/5 hover:bg-white/15 rounded-lg transition-all"
+                  aria-label="Dismiss import summary"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Main Scrollable Viewport */}
           <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden px-3 sm:px-6 lg:px-8 py-4 space-y-6 scrollbar-thin">

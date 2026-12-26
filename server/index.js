@@ -23,6 +23,7 @@ const {
 const {
   getAccessToken,
   importSpotifyPlaylist,
+  parseManualPlaylistImport,
   searchSpotifyTracks,
   searchSpotifyCatalog
 } = require('./spotify');
@@ -796,6 +797,31 @@ app.post('/api/spotify/import', async (req, res) => {
     res.status(err.statusCode || 422).json({
       error: err.message || 'Could not import this Spotify playlist. Make sure it is a valid Public playlist URL.',
       code: err.code || 'SPOTIFY_PLAYLIST_UNAVAILABLE'
+    });
+  }
+});
+
+// Option D: Import full playlist from CSV or plain text (supports 150, 200, 500+ tracks; no Spotify OAuth or fabricated IDs)
+app.post('/api/playlists/import-text', createRateLimiter({ windowMs: 60 * 1000, max: 30 }), (req, res) => {
+  const { content, name, format } = req.body || {};
+  if (typeof content !== 'string' || !content.trim()) {
+    return res.status(400).json({
+      error: 'Please paste songs or upload a CSV/text file first.',
+      code: 'EMPTY_PLAYLIST_IMPORT'
+    });
+  }
+
+  try {
+    const result = parseManualPlaylistImport({
+      content,
+      name: typeof name === 'string' ? name.slice(0, 120) : '',
+      format: format === 'csv' || format === 'text' ? format : 'auto'
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.statusCode || 400).json({
+      error: err.message || 'Could not parse playlist file or text.',
+      code: err.code || 'INVALID_PLAYLIST_IMPORT'
     });
   }
 });

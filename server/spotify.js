@@ -131,6 +131,264 @@ async function getAccessToken() {
 }
 
 const spotifyPlaylistCache = new Map();
+const MAX_SPOTIFY_CACHE_ENTRIES = 100;
+const SPOTIFY_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_MANUAL_IMPORT_TRACKS = 5000;
+
+function getCachedSpotifyPlaylist(playlistId) {
+  const entry = spotifyPlaylistCache.get(playlistId);
+  if (!entry) return null;
+  if (!entry.expiresAt || entry.expiresAt <= Date.now()) {
+    spotifyPlaylistCache.delete(playlistId);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedSpotifyPlaylist(playlistId, value) {
+  if (spotifyPlaylistCache.size >= MAX_SPOTIFY_CACHE_ENTRIES) {
+    const oldestKey = spotifyPlaylistCache.keys().next().value;
+    spotifyPlaylistCache.delete(oldestKey);
+  }
+  spotifyPlaylistCache.set(playlistId, {
+    value,
+    expiresAt: Date.now() + SPOTIFY_CACHE_TTL_MS
+  });
+}
+
+function clearSpotifyPlaylistCache() {
+  spotifyPlaylistCache.clear();
+}
+
+/**
+ * RFC-4180 aware CSV line splitter (supports quoted fields & escaped quotes "")
+ */
+function parseCsvRow(line) {
+  const cols = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cols.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cols.push(cur.trim());
+  return { cols, unclosedQuote: inQuotes };
+}
+
+function parseDurationInput(raw) {
+  if (raw === null || raw === undefined || raw === '') return { duration: null, durationMs: null, durationSeconds: null, durationKnown: false };
+  const s = String(raw).trim();
+  if (/^\d+$/.test(s)) {
+    const num = parseInt(s, 10);
+    if (num >= 10000) {
+      const sec = Math.round(num / 1000);
+      return { duration: formatDurationMs(num), durationMs: num, durationSeconds: sec, durationKnown: true };
+    }
+    if (num > 5 && num < 7200) {
+      return { duration: formatDurationMs(num * 1000), durationMs: num * 1000, durationSeconds: num, durationKnown: true };
+    }
+  }
+  const mmss = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (mmss) {
+    const sec = parseInt(mmss[1], 10) * 60 + parseInt(mmss[2], 10);
+    if (sec > 5) {
+      return { duration: `${parseInt(mmss[1], 10)}:${mmss[2]}`, durationMs: sec * 1000, durationSeconds: sec, durationKnown: true };
+    }
+  }
+  return { duration: null, durationMs: null, durationSeconds: null, durationKnown: false };
+}
+
+/**
+ * Pure CSV / plain-text playlist parser (Option D — supports 150, 200, 500+ tracks).
+ * Preserves exact original order & intentional duplicates; never fabricates Spotify IDs.
+ */
+function parseManualPlaylistImport({ content, name = '', format = 'auto' } = {}) {
+  const rawText = String(content || '').replace(/^\uFEFF/, '');
+  if (!rawText.trim()) {
+    const err = new Error('Please paste songs or upload a CSV/text file first.');
+    err.statusCode = 400;
+    err.code = 'EMPTY_PLAYLIST_IMPORT';
+    throw err;
+  }
+
+  const lines = rawText.split(/\r?\n/);
+  const firstNonEmpty = lines.find(l => l.trim().length > 0) || '';
+  const detectedFormat = format === 'csv' || format === 'text'
+    ? format
+    : (firstNonEmpty.includes(',') && (
+        /\b(track|title|song|artist|album|duration)\b/i.test(firstNonEmpty) ||
+        lines.filter(l => l.trim().includes(',')).length >= Math.max(1, Math.floor(lines.filter(l => l.trim()).length * 0.6))
+      ) ? 'csv' : 'text');
+
+  const tracks = [];
+  const skippedRows = [];
+  let skippedCount = 0;
+
+  const pushSkipped = (rowNumber, raw, reason) => {
+    skippedCount++;
+    if (skippedRows.length < 200) {
+      skippedRows.push({
+        rowNumber,
+        raw: String(raw || '').trim().slice(0, 140),
+        reason
+      });
+    }
+  };
+
+  let startIdx = 0;
+  let colMap = { title: 0, artist: 1, album: -1, duration: -1 };
+
+  if (detectedFormat === 'csv') {
+    const firstIdx = lines.findIndex(l => l.trim().length > 0);
+    if (firstIdx !== -1) {
+      const { cols } = parseCsvRow(lines[firstIdx]);
+      const lower = cols.map(c => c.toLowerCase());
+      const titleIdx = lower.findIndex(c => c === 'track name' || c === 'title' || c === 'song' || c === 'song title' || c === 'name');
+      const artistIdx = lower.findIndex(c => c.startsWith('artist') || c === 'artists' || c === 'singer');
+      if (titleIdx !== -1 && artistIdx !== -1) {
+        colMap = {
+          title: titleIdx,
+          artist: artistIdx,
+          album: lower.findIndex(c => c.startsWith('album')),
+          duration: lower.findIndex(c => c.includes('duration') || c === 'length' || c === 'time')
+        };
+        startIdx = firstIdx + 1;
+      }
+    }
+  }
+
+  for (let i = startIdx; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (tracks.length >= MAX_MANUAL_IMPORT_TRACKS) {
+      pushSkipped(i + 1, trimmed, `Exceeded maximum import limit (${MAX_MANUAL_IMPORT_TRACKS} tracks)`);
+      continue;
+    }
+
+    let title = '';
+    let artist = '';
+    let album = '';
+    let durRaw = '';
+
+    if (detectedFormat === 'csv') {
+      const { cols, unclosedQuote } = parseCsvRow(rawLine);
+      if (unclosedQuote) {
+        pushSkipped(i + 1, trimmed, 'Malformed CSV row (unclosed quote)');
+        continue;
+      }
+      title = (cols[colMap.title] || '').trim();
+      artist = (cols[colMap.artist] || '').trim().replace(/;/g, ', ');
+      album = colMap.album >= 0 ? (cols[colMap.album] || '').trim() : '';
+      durRaw = colMap.duration >= 0 ? (cols[colMap.duration] || '').trim() : '';
+      if (!title || !artist) {
+        pushSkipped(i + 1, trimmed, !title ? 'Missing song title' : 'Missing artist name');
+        continue;
+      }
+    } else {
+      // Plain text format: "Song Title - Artist" (also supports en/em dash and TSV)
+      const cleaned = trimmed.replace(/^\d+[.)]\s+/, '').trim();
+      if (cleaned.includes('\t')) {
+        const parts = cleaned.split('\t').map(p => p.trim());
+        title = parts[0] || '';
+        artist = parts[1] || '';
+        album = parts[2] || '';
+      } else {
+        const dashMatch = cleaned.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+        if (!dashMatch) {
+          pushSkipped(i + 1, trimmed, 'Expected "Song Title - Artist" format');
+          continue;
+        }
+        title = dashMatch[1].trim();
+        artist = dashMatch[2].trim();
+      }
+      if (!title || !artist) {
+        pushSkipped(i + 1, trimmed, !title ? 'Missing song title' : 'Missing artist name');
+        continue;
+      }
+    }
+
+    const dur = parseDurationInput(durRaw);
+    tracks.push({
+      id: null,
+      uri: null,
+      spotifyUri: null,
+      spotifyUrl: null,
+      spotifyVerified: false,
+      title,
+      artist,
+      album: album || (name.trim() || 'Imported Playlist'),
+      duration: dur.duration,
+      durationMs: dur.durationMs,
+      durationSeconds: dur.durationSeconds,
+      durationKnown: dur.durationKnown,
+      streamCount: 'Imported Track',
+      popularity: 85,
+      reason: 'Imported from CSV / Text list (not Spotify-verified)',
+      artworkUrl: 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600&auto=format&fit=crop&q=80',
+      previewUrl: null,
+      candidateVideoIds: [],
+      youtubeVideoId: null,
+      isSpotify: false,
+      isPlayable: true,
+      unavailable: false
+    });
+  }
+
+  const uniqueKeys = new Set();
+  for (const t of tracks) {
+    uniqueKeys.add(`${t.title.toLowerCase()}::${t.artist.toLowerCase()}`);
+  }
+  const uniqueTrackCount = uniqueKeys.size;
+  const duplicateCount = tracks.length - uniqueTrackCount;
+  const unknownDurationCount = tracks.filter(t => !t.durationKnown).length;
+  const playlistTitle = String(name || '').trim() || 'Imported Playlist';
+
+  const playlist = {
+    id: `imported_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    title: playlistTitle,
+    description: `Imported ${tracks.length} track${tracks.length === 1 ? '' : 's'} from ${detectedFormat.toUpperCase()} (${skippedCount} skipped, ${duplicateCount} duplicate${duplicateCount === 1 ? '' : 's'}). Tracks are not Spotify-verified.`,
+    owner: 'AuraBeat Import',
+    emoji: '📄',
+    color: 'from-cyan-600 to-slate-900',
+    artworkUrl: 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600&auto=format&fit=crop&q=80',
+    spotifyUrl: null,
+    trackCount: tracks.length,
+    tracksCount: tracks.length,
+    importedCount: tracks.length,
+    uniqueTrackCount,
+    duplicateCount,
+    unavailableCount: 0,
+    unknownDurationCount,
+    skippedCount,
+    sourceTrackCount: tracks.length + skippedCount,
+    isTruncated: false,
+    partial: skippedCount > 0,
+    notice: skippedCount > 0
+      ? `Imported ${tracks.length} track${tracks.length === 1 ? '' : 's'}; skipped ${skippedCount} malformed row${skippedCount === 1 ? '' : 's'}. Tracks are not Spotify-verified.`
+      : null,
+    format: detectedFormat,
+    source: 'manual_import',
+    spotifyVerified: false,
+    isSpotify: false,
+    tracks
+  };
+
+  return { playlist, skippedRows, skippedCount, format: detectedFormat };
+}
 
 /**
  * Validate and extract a Spotify playlist ID from a URL, URI, shortlink, or bare ID.
@@ -184,23 +442,44 @@ async function parseSpotifyPlaylistId(playlistIdOrUrl) {
 async function importSpotifyPlaylist(playlistIdOrUrl) {
   const playlistId = await parseSpotifyPlaylistId(playlistIdOrUrl);
 
-  if (spotifyPlaylistCache.has(playlistId)) {
-    return spotifyPlaylistCache.get(playlistId);
+  const cached = getCachedSpotifyPlaylist(playlistId);
+  if (cached) {
+    return cached;
   }
 
   const canonicalUrl = `https://open.spotify.com/playlist/${playlistId}`;
   const embedUrl = `https://open.spotify.com/embed/playlist/${playlistId}`;
 
-  // Fetch official Spotify oEmbed metadata in parallel with public embed player payload
+  // Fetch official Spotify oEmbed metadata in parallel with public embed player payload (with 429 Retry-After handling)
   const [oembedRes, embedRes] = await Promise.allSettled([
-    axios.get(`https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 6000 }),
-    axios.get(embedUrl, {
+    spotifyApiRequest({
+      method: 'get',
+      url: `https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`,
+      timeout: 6000
+    }),
+    spotifyApiRequest({
+      method: 'get',
+      url: embedUrl,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
       },
       timeout: 7000
     })
   ]);
+
+  if (
+    embedRes.status === 'rejected' &&
+    embedRes.reason?.code === 'SPOTIFY_RATE_LIMITED'
+  ) {
+    throw embedRes.reason;
+  }
+  if (
+    oembedRes.status === 'rejected' &&
+    oembedRes.reason?.code === 'SPOTIFY_RATE_LIMITED' &&
+    embedRes.status === 'rejected'
+  ) {
+    throw oembedRes.reason;
+  }
 
   const oembed = oembedRes.status === 'fulfilled' ? oembedRes.value?.data : null;
   let entity = null;
@@ -286,7 +565,8 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
       candidateVideoIds: [],
       youtubeVideoId: null,
       isSpotify: true,
-      isPlayable: t.isPlayable !== false
+      isPlayable: t.isPlayable !== false,
+      unavailable: t.isPlayable === false
     };
   });
 
@@ -298,6 +578,8 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
   }
   const uniqueTrackCount = uniqueKeys.size;
   const duplicateCount = tracks.length - uniqueTrackCount;
+  const unavailableCount = tracks.filter(t => t.unavailable || t.isPlayable === false).length;
+  const unknownDurationCount = tracks.filter(t => !t.durationKnown).length;
 
   // Detect real source total count from public metadata (never fabricate or scrape private APIs)
   let sourceTrackCount = null;
@@ -353,6 +635,10 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
     notice = `Imported ${tracks.length} tracks. Spotify's public embed may limit public playlists to 100 tracks without full Spotify API access.`;
   }
 
+  const unknownTrackCount = sourceTrackCount !== null && sourceTrackCount > tracks.length
+    ? sourceTrackCount - tracks.length
+    : null;
+
   const playlistResult = {
     id: `spotify_${playlistId}`,
     spotifyPlaylistId: playlistId,
@@ -372,6 +658,9 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
     importedCount: tracks.length,
     uniqueTrackCount,
     duplicateCount,
+    unavailableCount,
+    unknownDurationCount,
+    unknownTrackCount,
     sourceTrackCount,
     isTruncated,
     tracks,
@@ -382,7 +671,7 @@ async function importSpotifyPlaylist(playlistIdOrUrl) {
   };
 
   if (tracks.length > 0 && !isTruncated) {
-    spotifyPlaylistCache.set(playlistId, playlistResult);
+    setCachedSpotifyPlaylist(playlistId, playlistResult);
   }
   return playlistResult;
 }
@@ -951,6 +1240,9 @@ module.exports = {
   parseSpotifyPlaylistId,
   getAccessToken,
   importSpotifyPlaylist,
+  clearSpotifyPlaylistCache,
+  parseCsvRow,
+  parseManualPlaylistImport,
   getSpotifyPlaylist,
   getSpotifyAuthUrl,
   handleSpotifyCallback,
