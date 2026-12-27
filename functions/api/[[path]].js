@@ -1,8 +1,61 @@
 // functions/api/[[path]].js
 // Cloudflare Pages Function: same-origin /api/* reverse proxy to the fixed Render backend.
 // Preserves first-party SameSite=Lax cookies, OAuth 302 redirects, and client IP safely.
+// Optionally uses free-tier Cloudflare Workers KV (env.YT_CACHE_KV) for shared persistent
+// YouTube candidate-video caching across users and Render restarts.
 
 export const FIXED_BACKEND_ORIGIN = 'https://joyson-music.onrender.com';
+const YT_KV_PREFIX = 'yt:v1:';
+const YT_KV_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const YT_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+const VERSION_TAG_RE = /\b(remix|live|acoustic|lofi|lo-fi|slowed|reverb|unplugged|instrumental|karaoke|cover|mashup)\b/gi;
+
+export function buildYtKvKey(title, artist = '') {
+  const rawTitle = String(title || '').toLowerCase();
+  const versionTags = [...new Set((rawTitle.match(VERSION_TAG_RE) || []).map(t => t.replace(/-/g, '')))]
+    .sort()
+    .join(',');
+
+  const cleanedTitle = rawTitle
+    .replace(/\(from\s+["']?[^)"']+["']?\)/gi, ' ')
+    .replace(/\[(official|lyric|lyrics|audio|video|hd|4k|full song|music video|visualizer|mv)[^\]]*\]/gi, ' ')
+    .replace(/\((official|lyric|lyrics|audio|video|hd|4k|full song|music video|visualizer|mv|feat\.|ft\.)[^)]*\)/gi, ' ')
+    .replace(/\s+-\s+(remaster(ed)?|radio edit|single version|album version|from\s+.*)$/gi, ' ')
+    .replace(/[^a-z0-9\s\u0900-\u0D7F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleanedTitle) return null;
+
+  const primaryArtist = String(artist || '')
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\/|\bx\b/i)[0]
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u0D7F]/g, '')
+    .trim();
+
+  const key = `${YT_KV_PREFIX}${cleanedTitle}|${primaryArtist}|${versionTags}`;
+  return key.slice(0, 480);
+}
+
+function getValidVideoIds(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const valid = [];
+  for (const id of list) {
+    if (typeof id === 'string' && YT_ID_RE.test(id) && !seen.has(id)) {
+      seen.add(id);
+      valid.push(id);
+    }
+  }
+  return valid;
+}
+
+function runInBackground(context, promise) {
+  const safe = Promise.resolve(promise).catch(() => {});
+  if (typeof context?.waitUntil === 'function') {
+    context.waitUntil(safe);
+  }
+}
 
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   'host',
@@ -70,6 +123,69 @@ export async function onRequest(context) {
   }
 
   const { incomingUrl, targetUrl } = urls;
+  const method = request.method.toUpperCase();
+  const kv = env?.YT_CACHE_KV && typeof env.YT_CACHE_KV.get === 'function' ? env.YT_CACHE_KV : null;
+  const isCandidateLookup = method === 'GET' && incomingUrl.pathname === '/api/candidate-videos';
+  const isCandidateInvalidate = method === 'POST' && incomingUrl.pathname === '/api/candidate-videos/invalidate';
+
+  // 1. Free-tier Cloudflare Workers KV shared lookup (serves verified IDs even if Render sleeps or YouTube quota is hit)
+  let lookupKvKey = null;
+  if (isCandidateLookup) {
+    const title = incomingUrl.searchParams.get('title') || '';
+    const artist = incomingUrl.searchParams.get('artist') || '';
+    lookupKvKey = buildYtKvKey(title, artist);
+    if (kv && lookupKvKey) {
+      try {
+        const cached = await kv.get(lookupKvKey, { type: 'json' });
+        const videoIds = getValidVideoIds(cached?.videoIds);
+        if (videoIds.length > 0) {
+          return new Response(
+            JSON.stringify({
+              videoIds,
+              videoId: videoIds[0],
+              available: true,
+              cached: true,
+              quotaExceeded: false,
+              dailyQuotaExceeded: false,
+              rateLimited: false,
+              resetAt: null,
+              retryAfterSeconds: 0,
+              candidatesFound: videoIds.length,
+              verifiedCount: videoIds.length,
+              rejectedCount: 0,
+              cacheStatus: 'edge_kv_hit',
+              validationResult: 'verified',
+              reason: null,
+              message: null
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-AuraBeat-Cache': 'HIT-KV'
+              }
+            }
+          );
+        }
+      } catch (e) {
+        // Gracefully fall through to Render if KV read fails or hits free-tier limits
+      }
+    }
+  }
+
+  // Clone invalidation payload before request.body stream is consumed by fetch()
+  let invalidatePayload = null;
+  if (isCandidateInvalidate && kv) {
+    try {
+      const body = await request.clone().json();
+      const key = buildYtKvKey(body?.title || '', body?.artist || '');
+      const badId = typeof body?.videoId === 'string' ? body.videoId.trim() : '';
+      if (key && YT_ID_RE.test(badId)) {
+        invalidatePayload = { key, badId };
+      }
+    } catch (e) {}
+  }
 
   // Rebuild outgoing headers cleanly, overwriting any client-supplied proxy/IP headers.
   const outgoingHeaders = new Headers();
@@ -97,7 +213,6 @@ export async function onRequest(context) {
     outgoingHeaders.delete('x-proxy-secret');
   }
 
-  const method = request.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
 
   let upstream;
@@ -121,6 +236,51 @@ export async function onRequest(context) {
           'Cache-Control': 'no-store'
         }
       }
+    );
+  }
+
+  // 2. Populate shared KV asynchronously on verified Render cache miss (never cache empty or quota-exceeded responses!)
+  if (isCandidateLookup && kv && lookupKvKey && upstream.ok) {
+    const contentType = upstream.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const clonedForCache = upstream.clone();
+      runInBackground(
+        context,
+        (async () => {
+          const data = await clonedForCache.json();
+          if (data && data.available && !data.quotaExceeded) {
+            const videoIds = getValidVideoIds(data.videoIds);
+            if (videoIds.length > 0 && typeof kv.put === 'function') {
+              await kv.put(
+                lookupKvKey,
+                JSON.stringify({ videoIds, savedAt: Date.now() }),
+                { expirationTtl: YT_KV_TTL_SECONDS }
+              );
+            }
+          }
+        })()
+      );
+    }
+  }
+
+  // 3. Synchronize invalidation in shared KV only after backend confirms valid invalidation
+  if (isCandidateInvalidate && kv && invalidatePayload && upstream.ok) {
+    runInBackground(
+      context,
+      (async () => {
+        const existing = await kv.get(invalidatePayload.key, { type: 'json' });
+        const currentIds = getValidVideoIds(existing?.videoIds);
+        const remaining = currentIds.filter(id => id !== invalidatePayload.badId);
+        if (remaining.length > 0 && typeof kv.put === 'function') {
+          await kv.put(
+            invalidatePayload.key,
+            JSON.stringify({ videoIds: remaining, savedAt: Date.now() }),
+            { expirationTtl: YT_KV_TTL_SECONDS }
+          );
+        } else if (currentIds.length > 0 && typeof kv.delete === 'function') {
+          await kv.delete(invalidatePayload.key);
+        }
+      })()
     );
   }
 

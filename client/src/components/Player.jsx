@@ -1,5 +1,5 @@
 // src/components/Player.jsx
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo, useCallback, memo } from "react";
 import { 
   Play, 
   Pause, 
@@ -422,6 +422,120 @@ function EqualizerModal({ isOpen, onClose, eqGains, onGainChange, onSelectPreset
   );
 }
 
+const TrackRow = memo(function TrackRow({
+  track,
+  idx,
+  isThisSelected,
+  isRowPlaying,
+  isLiked,
+  vibeTitle,
+  onPlay,
+  onAddToQueue,
+  onAddToPlaylist,
+  onToggleLike
+}) {
+  const isUnavailable = Boolean(track.unavailable || track.isLocal);
+
+  return (
+    <div
+      onClick={() => onPlay(track)}
+      className={`group grid grid-cols-12 gap-3 items-center px-4 py-2.5 rounded-xl transition-colors ${
+        isUnavailable
+          ? "opacity-50 cursor-not-allowed"
+          : isThisSelected
+            ? "bg-cyan-500/15 border border-cyan-400/30 shadow-[0_0_18px_rgba(34,211,238,0.12)] cursor-pointer"
+            : "hover:bg-white/5 border border-transparent cursor-pointer"
+      }`}
+    >
+      {/* # Column */}
+      <div className="col-span-1 flex items-center justify-center font-mono text-xs">
+        {isRowPlaying ? (
+          <span className="flex items-end gap-0.5 h-3">
+            <span className="w-1 bg-cyan-400 h-full animate-bounce" />
+            <span className="w-1 bg-cyan-400 h-2/3 animate-bounce [animation-delay:0.2s]" />
+            <span className="w-1 bg-cyan-400 h-full animate-bounce [animation-delay:0.4s]" />
+          </span>
+        ) : (
+          <span className={`group-hover:hidden ${isThisSelected ? "text-cyan-300 font-bold" : "text-slate-400"}`}>
+            {idx + 1}
+          </span>
+        )}
+        <Play className={`w-3.5 h-3.5 fill-current hidden group-hover:block ${isThisSelected ? "text-cyan-300" : "text-white"}`} />
+      </div>
+
+      {/* Title & Artist & Artwork Column */}
+      <div className="col-span-6 md:col-span-5 flex items-center gap-3 min-w-0">
+        <img
+          src={track.artworkUrl || (track.youtubeVideoId ? `https://i.ytimg.com/vi/${track.youtubeVideoId}/hqdefault.jpg` : `https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=100&auto=format&fit=crop&q=80`)}
+          alt={track.title}
+          className="w-10 h-10 rounded-lg object-cover flex-shrink-0 bg-[#182032]"
+          loading="lazy"
+          decoding="async"
+          onError={(e) => {
+            e.currentTarget.onerror = null;
+            e.currentTarget.src = `https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=100&auto=format&fit=crop&q=80`;
+          }}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <p className={`text-sm font-semibold truncate ${isThisSelected ? "text-cyan-300" : "text-white group-hover:underline"}`}>
+              {track.title}
+            </p>
+            {track.explicit && (
+              <span className="text-[9px] px-1 py-0.2 rounded bg-white/15 text-slate-200 font-extrabold flex-shrink-0" title="Explicit">
+                E
+              </span>
+            )}
+            {isUnavailable && (
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/10 text-slate-300 flex-shrink-0" title={track.restrictionReason || "Unavailable"}>
+                {track.isLocal ? "Local" : track.restrictionReason ? `Restricted (${track.restrictionReason})` : "Unavailable"}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-400 truncate mt-0.5">
+            {track.artist}{track.spotifyUri ? ` • ${track.id || track.spotifyUri}` : ""}
+          </p>
+        </div>
+      </div>
+
+      {/* Album / Vibe Column (Desktop only) */}
+      <div className="hidden md:block col-span-3 text-xs text-slate-400 truncate">
+        {track.album || track.genre || vibeTitle}
+      </div>
+
+      {/* Duration Column */}
+      <div className="col-span-3 md:col-span-2 text-right font-mono text-xs text-slate-400">
+        {track.duration || "—"}
+      </div>
+
+      {/* Action Icons Column */}
+      <div className="col-span-2 md:col-span-1 flex items-center justify-end gap-1" onClick={e => e.stopPropagation()}>
+        <button
+          onClick={() => onAddToQueue(track)}
+          className="hidden sm:inline-flex p-1.5 text-slate-400 hover:text-cyan-300 rounded transition-colors"
+          title="Add to Queue"
+        >
+          <ListMusic className="w-3.5 h-3.5" />
+        </button>
+        <button
+          onClick={() => onAddToPlaylist(track)}
+          className="p-1.5 text-slate-400 hover:text-white rounded transition-colors"
+          title="Add to Playlist"
+        >
+          <Plus className="w-4 h-4" />
+        </button>
+        <button
+          onClick={() => onToggleLike(track)}
+          className={`p-1.5 rounded transition-colors ${isLiked ? "text-cyan-300" : "text-slate-400 hover:text-white"}`}
+          title={isLiked ? "Unlike" : "Like"}
+        >
+          <Heart className={`w-4 h-4 ${isLiked ? "fill-cyan-400 text-cyan-400" : ""}`} />
+        </button>
+      </div>
+    </div>
+  );
+});
+
 function BeatsVisualizerModal({ isOpen, onClose, isPlaying, track, colorTheme }) {
   const canvasRef = useRef(null);
   const animFrameRef = useRef(null);
@@ -430,11 +544,39 @@ function BeatsVisualizerModal({ isOpen, onClose, isPlaying, track, colorTheme })
     if (!isOpen) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    let width = (canvas.width = canvas.offsetWidth);
-    let height = (canvas.height = canvas.offsetHeight);
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
 
-    const numBars = 44;
+    const prefersReducedMotion = typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    let width = 0;
+    let height = 0;
+    let centerY = 0;
+    let topGradient = null;
+    let mirrorGradient = null;
+
+    // Cache gradients once per resize instead of allocating 2 new gradients per bar per frame
+    const setupSizeAndGradients = () => {
+      width = canvas.width = Math.max(1, canvas.offsetWidth);
+      height = canvas.height = Math.max(1, canvas.offsetHeight);
+      centerY = height / 2;
+
+      topGradient = ctx.createLinearGradient(0, centerY, 0, centerY - height * 0.45);
+      topGradient.addColorStop(0, '#1ed760');
+      topGradient.addColorStop(0.6, '#06b6d4');
+      topGradient.addColorStop(1, '#a855f7');
+
+      mirrorGradient = ctx.createLinearGradient(0, centerY, 0, centerY + height * 0.3);
+      mirrorGradient.addColorStop(0, 'rgba(30, 215, 96, 0.4)');
+      mirrorGradient.addColorStop(1, 'rgba(6, 182, 212, 0.0)');
+    };
+
+    setupSizeAndGradients();
+    window.addEventListener('resize', setupSizeAndGradients);
+
+    const numBars = 40;
     const bars = Array.from({ length: numBars }, (_, i) => ({
       height: Math.random() * 60 + 20,
       targetHeight: Math.random() * 60 + 20,
@@ -442,7 +584,7 @@ function BeatsVisualizerModal({ isOpen, onClose, isPlaying, track, colorTheme })
       hue: (i / numBars) * 120 + 140,
     }));
 
-    const particles = Array.from({ length: 28 }, () => ({
+    const particles = Array.from({ length: 24 }, () => ({
       x: Math.random() * width,
       y: Math.random() * height,
       size: Math.random() * 3 + 1,
@@ -451,12 +593,13 @@ function BeatsVisualizerModal({ isOpen, onClose, isPlaying, track, colorTheme })
       alpha: Math.random() * 0.7 + 0.3
     }));
 
-    const render = () => {
-      ctx.fillStyle = 'rgba(10, 10, 10, 0.25)';
+    const drawFrame = () => {
+      ctx.fillStyle = 'rgba(10, 10, 10, 0.28)';
       ctx.fillRect(0, 0, width, height);
 
-      // Draw floating beat particles
-      particles.forEach(p => {
+      // Draw floating beat particles (no per-particle shadowBlur for smooth mobile GPU FPS)
+      for (let pIdx = 0; pIdx < particles.length; pIdx++) {
+        const p = particles[pIdx];
         p.y += isPlaying ? p.speedY * 1.8 : p.speedY * 0.5;
         p.x += p.speedX;
         if (p.y < 0) {
@@ -466,40 +609,28 @@ function BeatsVisualizerModal({ isOpen, onClose, isPlaying, track, colorTheme })
         ctx.beginPath();
         ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
         ctx.fillStyle = `rgba(30, 215, 96, ${p.alpha})`;
-        ctx.shadowBlur = 10;
-        ctx.shadowColor = '#1ed760';
         ctx.fill();
-        ctx.shadowBlur = 0;
-      });
+      }
 
-      // Draw 3D-styled Mirror Spectrum Bars
+      // Draw mirrored spectrum bars using cached gradients (zero shadowBlur software pass)
       const barWidth = (width / numBars) * 0.75;
       const gap = (width / numBars) * 0.25;
-      const centerY = height / 2;
 
-      bars.forEach((bar, i) => {
-        if (isPlaying) {
+      for (let i = 0; i < bars.length; i++) {
+        const bar = bars[i];
+        if (isPlaying && !prefersReducedMotion) {
           if (Math.abs(bar.height - bar.targetHeight) < 4) {
             bar.targetHeight = Math.random() * (height * 0.42) + 15;
           }
           bar.height += (bar.targetHeight - bar.height) * bar.speed;
-        } else {
+        } else if (!isPlaying) {
           bar.height += (10 - bar.height) * 0.1;
         }
 
         const x = i * (barWidth + gap) + gap / 2;
         const currentH = bar.height;
 
-        // Top bar
-        const gradient = ctx.createLinearGradient(0, centerY, 0, centerY - currentH);
-        gradient.addColorStop(0, '#1ed760');
-        gradient.addColorStop(0.6, '#06b6d4');
-        gradient.addColorStop(1, '#a855f7');
-
-        ctx.fillStyle = gradient;
-        ctx.shadowBlur = isPlaying ? 15 : 0;
-        ctx.shadowColor = '#1ed760';
-        
+        ctx.fillStyle = topGradient;
         ctx.beginPath();
         if (ctx.roundRect) {
           ctx.roundRect(x, centerY - currentH, barWidth, currentH, [4, 4, 0, 0]);
@@ -508,11 +639,7 @@ function BeatsVisualizerModal({ isOpen, onClose, isPlaying, track, colorTheme })
         }
         ctx.fill();
 
-        // Bottom mirrored bar
-        const mirrorGrad = ctx.createLinearGradient(0, centerY, 0, centerY + currentH * 0.6);
-        mirrorGrad.addColorStop(0, 'rgba(30, 215, 96, 0.4)');
-        mirrorGrad.addColorStop(1, 'rgba(6, 182, 212, 0.0)');
-        ctx.fillStyle = mirrorGrad;
+        ctx.fillStyle = mirrorGradient;
         ctx.beginPath();
         if (ctx.roundRect) {
           ctx.roundRect(x, centerY, barWidth, currentH * 0.6, [0, 0, 4, 4]);
@@ -520,16 +647,37 @@ function BeatsVisualizerModal({ isOpen, onClose, isPlaying, track, colorTheme })
           ctx.rect(x, centerY, barWidth, currentH * 0.6);
         }
         ctx.fill();
-
-        ctx.shadowBlur = 0;
-      });
-
-      animFrameRef.current = requestAnimationFrame(render);
+      }
     };
 
+    const render = () => {
+      if (document.hidden) {
+        animFrameRef.current = null;
+        return;
+      }
+      drawFrame();
+      if (!prefersReducedMotion) {
+        animFrameRef.current = requestAnimationFrame(render);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (animFrameRef.current) {
+          cancelAnimationFrame(animFrameRef.current);
+          animFrameRef.current = null;
+        }
+      } else if (!prefersReducedMotion && !animFrameRef.current) {
+        render();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
     render();
 
     return () => {
+      window.removeEventListener('resize', setupSizeAndGradients);
+      document.removeEventListener('visibilitychange', handleVisibility);
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
     };
   }, [isOpen, isPlaying]);
@@ -1013,6 +1161,7 @@ export default function Player({
   // High-precision 80ms media-clock time sync across YouTube Engine and HTML5 Audio
   // Reads directly from the media engine clock so playback speed changes stay drift-free!
   const lastReportedTimeRef = useRef(-1);
+  const lastReportedDurationRef = useRef(-1);
   useEffect(() => {
     syncIntervalRef.current = setInterval(() => {
       if (isDraggingScrubberRef.current) return;
@@ -1028,7 +1177,10 @@ export default function Player({
               setCurrentTime(time);
             }
             const fullDur = ytPlayerRef.current.getDuration();
-            if (fullDur && fullDur > 10) setDuration(fullDur);
+            if (fullDur && fullDur > 10 && Math.abs(fullDur - lastReportedDurationRef.current) >= 0.25) {
+              lastReportedDurationRef.current = fullDur;
+              setDuration(fullDur);
+            }
           }
         } catch (e) {}
         return;
@@ -1044,7 +1196,11 @@ export default function Player({
           }
         }
         if (audioRef.current.duration && !isNaN(audioRef.current.duration)) {
-          setDuration(audioRef.current.duration);
+          const d = audioRef.current.duration;
+          if (Math.abs(d - lastReportedDurationRef.current) >= 0.25) {
+            lastReportedDurationRef.current = d;
+            setDuration(d);
+          }
         }
       }
     }, 80);
@@ -1127,33 +1283,56 @@ export default function Player({
     }
   }, [playlist, initialTracks]);
 
-  // Direct, rock-solid track reference
-  const baseList = showLikedOnly ? likedSongs : tracks;
-  const filteredByCategory = baseList.filter(track => {
-    if (selectedCategory === "all") return true;
-    const cat = (track.category || "").toLowerCase();
-    const title = (track.title || "").toLowerCase();
-    if (selectedCategory === "mass") {
-      return cat === "mass" || cat === "workout" || cat === "dance" || title.includes("mass") || title.includes("dance") || title.includes("beat") || title.includes("dj");
-    }
-    if (selectedCategory === "romantic") {
-      return cat === "romantic" || cat === "love" || title.includes("love") || title.includes("prema") || title.includes("pyar") || title.includes("ishq") || title.includes("dil");
-    }
-    if (selectedCategory === "chill") {
-      return cat === "chill" || cat === "lofi" || cat === "acoustic" || title.includes("chill") || title.includes("unplugged") || title.includes("acoustic");
-    }
-    if (selectedCategory === "classics") {
-      return cat === "classics" || cat === "retro" || (track.streamCount && (track.streamCount.includes("M") || track.streamCount.includes("B")));
-    }
-    return true;
-  });
+  // Memoized track filtering so 80ms currentTime updates do not re-filter 100+ tracks
+  const displayedList = useMemo(() => {
+    const baseList = showLikedOnly ? likedSongs : tracks;
+    const filteredByCategory = baseList.filter(track => {
+      if (selectedCategory === "all") return true;
+      const cat = (track.category || "").toLowerCase();
+      const title = (track.title || "").toLowerCase();
+      if (selectedCategory === "mass") {
+        return cat === "mass" || cat === "workout" || cat === "dance" || title.includes("mass") || title.includes("dance") || title.includes("beat") || title.includes("dj");
+      }
+      if (selectedCategory === "romantic") {
+        return cat === "romantic" || cat === "love" || title.includes("love") || title.includes("prema") || title.includes("pyar") || title.includes("ishq") || title.includes("dil");
+      }
+      if (selectedCategory === "chill") {
+        return cat === "chill" || cat === "lofi" || cat === "acoustic" || title.includes("chill") || title.includes("unplugged") || title.includes("acoustic");
+      }
+      if (selectedCategory === "classics") {
+        return cat === "classics" || cat === "retro" || (track.streamCount && (track.streamCount.includes("M") || track.streamCount.includes("B")));
+      }
+      return true;
+    });
 
-  const displayedList = filterQuery.trim()
-    ? filteredByCategory.filter(t => 
-        (t.title || "").toLowerCase().includes(filterQuery.toLowerCase()) || 
-        (t.artist || "").toLowerCase().includes(filterQuery.toLowerCase())
-      )
-    : filteredByCategory;
+    const q = filterQuery.trim().toLowerCase();
+    return q
+      ? filteredByCategory.filter(t =>
+          (t.title || "").toLowerCase().includes(q) ||
+          (t.artist || "").toLowerCase().includes(q)
+        )
+      : filteredByCategory;
+  }, [showLikedOnly, likedSongs, tracks, selectedCategory, filterQuery]);
+
+  const likedTitleSet = useMemo(() => {
+    const s = new Set();
+    for (const t of likedSongs) {
+      if (t?.title) s.add(t.title.toLowerCase());
+    }
+    return s;
+  }, [likedSongs]);
+
+  const handleOpenPlaylistModal = useCallback((track) => {
+    setTrackForPlaylistModal(track);
+  }, []);
+
+  // Stable callbacks for React.memo(TrackRow) so 80ms currentTime ticks skip re-rendering 100+ rows
+  const playTrackRef = useRef(null);
+  const addToQueueRef = useRef(null);
+  const toggleLikeRef = useRef(null);
+  const stableOnPlay = useCallback((t) => playTrackRef.current?.(t), []);
+  const stableOnAddToQueue = useCallback((t) => addToQueueRef.current?.(t), []);
+  const stableOnToggleLike = useCallback((t) => toggleLikeRef.current?.(t), []);
 
   const activeTrack = currentTrack || displayedList[0] || tracks[0] || null;
 
@@ -2178,6 +2357,10 @@ export default function Player({
     { title: "Global Billboard 50", desc: "Worldwide Synthwave & Pop", emoji: "🇺🇸", query: "English", color: "from-blue-600 to-indigo-700" }
   ];
 
+  playTrackRef.current = playTrack;
+  addToQueueRef.current = addToQueue;
+  toggleLikeRef.current = toggleLike;
+
   return (
     <div className="w-full min-w-0 overflow-x-hidden space-y-6 pb-28 md:pb-24 font-sans text-white select-none">
       {/* Official Visible YouTube Embedded Player (>= 200x200px, unobstructed, controls & branding preserved) */}
@@ -2311,9 +2494,15 @@ export default function Player({
         onTimeUpdate={() => {
           if (!isCurrentAudioEvent()) return;
           if (!isDraggingScrubberRef.current && audioRef.current) {
-            setCurrentTime(audioRef.current.currentTime);
-            if (audioRef.current.duration && !isNaN(audioRef.current.duration)) {
-              setDuration(audioRef.current.duration);
+            const t = audioRef.current.currentTime;
+            if (typeof t === "number" && !isNaN(t) && Math.abs(t - lastReportedTimeRef.current) >= 0.04) {
+              lastReportedTimeRef.current = t;
+              setCurrentTime(t);
+            }
+            const d = audioRef.current.duration;
+            if (d && !isNaN(d) && Math.abs(d - lastReportedDurationRef.current) >= 0.25) {
+              lastReportedDurationRef.current = d;
+              setDuration(d);
             }
           }
         }}
@@ -2764,107 +2953,24 @@ export default function Player({
             className="space-y-0.5 max-h-[680px] overflow-y-auto scrollbar-thin pt-1"
           >
             {displayedList.map((track, idx) => {
-              const isThisSelected = activeTrack && (activeTrack.title.toLowerCase() === track.title.toLowerCase());
-              const isLiked = likedSongs.some(t => t.title.toLowerCase() === track.title.toLowerCase());
-              const isUnavailable = Boolean(track.unavailable || track.isLocal);
+              const titleLower = (track.title || "").toLowerCase();
+              const isThisSelected = Boolean(activeTrack && activeTrack.title.toLowerCase() === titleLower);
+              const isLiked = likedTitleSet.has(titleLower);
 
               return (
-                <div
+                <TrackRow
                   key={`${track.id || track.title}-${idx}`}
-                  onClick={() => playTrack(track)}
-                  className={`group grid grid-cols-12 gap-3 items-center px-4 py-2.5 rounded-xl transition-all ${
-                    isUnavailable
-                      ? "opacity-50 cursor-not-allowed"
-                      : isThisSelected 
-                        ? "bg-cyan-500/15 border border-cyan-400/30 shadow-[0_0_18px_rgba(34,211,238,0.12)] cursor-pointer" 
-                        : "hover:bg-white/5 border border-transparent cursor-pointer"
-                  }`}
-                >
-                  {/* # Column */}
-                  <div className="col-span-1 flex items-center justify-center font-mono text-xs">
-                    {isThisSelected && isPlaying ? (
-                      <span className="flex items-end gap-0.5 h-3">
-                        <span className="w-1 bg-cyan-400 h-full animate-bounce" />
-                        <span className="w-1 bg-cyan-400 h-2/3 animate-bounce [animation-delay:0.2s]" />
-                        <span className="w-1 bg-cyan-400 h-full animate-bounce [animation-delay:0.4s]" />
-                      </span>
-                    ) : (
-                      <span className={`group-hover:hidden ${isThisSelected ? "text-cyan-300 font-bold" : "text-slate-400"}`}>
-                        {idx + 1}
-                      </span>
-                    )}
-                    <Play className={`w-3.5 h-3.5 fill-current hidden group-hover:block ${isThisSelected ? "text-cyan-300" : "text-white"}`} />
-                  </div>
-
-                  {/* Title & Artist & Artwork Column */}
-                  <div className="col-span-6 md:col-span-5 flex items-center gap-3 min-w-0">
-                    <img 
-                      src={track.artworkUrl || (track.youtubeVideoId ? `https://i.ytimg.com/vi/${track.youtubeVideoId}/hqdefault.jpg` : `https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=100&auto=format&fit=crop&q=80`)} 
-                      alt={track.title}
-                      className="w-10 h-10 rounded-lg object-cover flex-shrink-0 bg-[#182032]"
-                      loading="lazy"
-                      onError={(e) => {
-                        e.currentTarget.onerror = null;
-                        e.currentTarget.src = `https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=100&auto=format&fit=crop&q=80`;
-                      }}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <p className={`text-sm font-semibold truncate ${isThisSelected ? "text-cyan-300" : "text-white group-hover:underline"}`}>
-                          {track.title}
-                        </p>
-                        {track.explicit && (
-                          <span className="text-[9px] px-1 py-0.2 rounded bg-white/15 text-slate-200 font-extrabold flex-shrink-0" title="Explicit">
-                            E
-                          </span>
-                        )}
-                        {isUnavailable && (
-                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/10 text-slate-300 flex-shrink-0" title={track.restrictionReason || "Unavailable"}>
-                            {track.isLocal ? "Local" : track.restrictionReason ? `Restricted (${track.restrictionReason})` : "Unavailable"}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-slate-400 truncate mt-0.5">
-                        {track.artist}{track.spotifyUri ? ` • ${track.id || track.spotifyUri}` : ""}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Album / Vibe Column (Desktop only) */}
-                  <div className="hidden md:block col-span-3 text-xs text-slate-400 truncate">
-                    {track.album || track.genre || vibeTitle}
-                  </div>
-
-                  {/* Duration Column */}
-                  <div className="col-span-3 md:col-span-2 text-right font-mono text-xs text-slate-400">
-                    {track.duration || "—"}
-                  </div>
-
-                  {/* Action Icons Column */}
-                  <div className="col-span-2 md:col-span-1 flex items-center justify-end gap-1" onClick={e => e.stopPropagation()}>
-                    <button
-                      onClick={() => addToQueue(track)}
-                      className="hidden sm:inline-flex p-1.5 text-slate-400 hover:text-cyan-300 rounded transition-colors"
-                      title="Add to Queue"
-                    >
-                      <ListMusic className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={() => setTrackForPlaylistModal(track)}
-                      className="p-1.5 text-slate-400 hover:text-white rounded transition-colors"
-                      title="Add to Playlist"
-                    >
-                      <Plus className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => toggleLike(track)}
-                      className={`p-1.5 rounded transition-colors ${isLiked ? "text-cyan-300" : "text-slate-400 hover:text-white"}`}
-                      title={isLiked ? "Unlike" : "Like"}
-                    >
-                      <Heart className={`w-4 h-4 ${isLiked ? "fill-cyan-400 text-cyan-400" : ""}`} />
-                    </button>
-                  </div>
-                </div>
+                  track={track}
+                  idx={idx}
+                  isThisSelected={isThisSelected}
+                  isRowPlaying={isThisSelected && isPlaying}
+                  isLiked={isLiked}
+                  vibeTitle={vibeTitle}
+                  onPlay={stableOnPlay}
+                  onAddToQueue={stableOnAddToQueue}
+                  onAddToPlaylist={handleOpenPlaylistModal}
+                  onToggleLike={stableOnToggleLike}
+                />
               );
             })}
 
@@ -2883,7 +2989,7 @@ export default function Player({
           FIXED BOTTOM PLAYER BAR (DESKTOP) — Cyan/Blue Glowing Theme
           ========================================================================= */}
       {activeTrack && (
-        <div className="hidden md:flex fixed bottom-0 left-0 right-0 h-20 bg-[#0b101d]/95 backdrop-blur-xl border-t border-cyan-500/20 z-50 px-4 items-center justify-between shadow-[0_-8px_30px_rgba(0,0,0,0.6)]">
+        <div className="hidden md:flex fixed bottom-0 left-0 right-0 h-20 bg-[#0b101d]/95 backdrop-blur-md border-t border-cyan-500/20 z-50 px-4 items-center justify-between shadow-[0_-8px_30px_rgba(0,0,0,0.6)]">
           {/* Left Column: Artwork + Title + Artist + Like + Add */}
           <div className="flex items-center gap-3 w-1/4 min-w-[210px]">
             <img 
@@ -3066,7 +3172,7 @@ export default function Player({
       {activeTrack && (
         <div 
           onClick={() => setShowMobileNowPlaying(true)}
-          className="md:hidden fixed bottom-16 left-2 right-2 h-14 bg-[#10182b]/95 backdrop-blur-lg border border-cyan-500/25 rounded-xl z-40 px-3 flex items-center justify-between shadow-2xl cursor-pointer"
+          className="md:hidden fixed bottom-16 left-2 right-2 h-14 bg-[#10182b]/95 backdrop-blur-sm border border-cyan-500/25 rounded-xl z-40 px-3 flex items-center justify-between shadow-2xl cursor-pointer"
         >
           <div className="absolute top-0 left-0 right-0 h-0.5 bg-white/10 rounded-t-xl overflow-hidden">
             <div 

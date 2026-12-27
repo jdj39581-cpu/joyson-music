@@ -615,12 +615,12 @@ export default function LyricsTheater({
         <div className="fixed inset-0 z-[70] bg-[#050914] text-white flex flex-col justify-between overflow-hidden animate-in fade-in duration-300">
           {/* Atmospheric blurred artwork glow background matching TV screenshot */}
           <div
-            className="absolute inset-0 opacity-30 blur-3xl scale-125 pointer-events-none transition-all duration-1000"
+            className="absolute inset-0 opacity-30 blur-xl md:blur-3xl scale-110 md:scale-125 pointer-events-none transition-opacity duration-700"
             style={{ backgroundImage: `url(${artworkUrl})`, backgroundSize: "cover", backgroundPosition: "center" }}
           />
           <div className="absolute inset-0 bg-gradient-to-br from-[#071127]/85 via-[#070b18]/80 to-[#03050c]/95 pointer-events-none" />
-          <div className="absolute top-1/4 left-1/4 w-[500px] h-[500px] bg-cyan-500/12 rounded-full blur-[120px] pointer-events-none" />
-          <div className="absolute bottom-1/4 right-1/4 w-[500px] h-[500px] bg-blue-600/12 rounded-full blur-[120px] pointer-events-none" />
+          <div className="absolute top-1/4 left-1/4 w-[420px] h-[420px] md:w-[560px] md:h-[560px] aura-glow-orb-cyan rounded-full pointer-events-none" />
+          <div className="absolute bottom-1/4 right-1/4 w-[420px] h-[420px] md:w-[560px] md:h-[560px] aura-glow-orb-blue rounded-full pointer-events-none" />
 
           {/* Top Bar */}
           <div className="relative z-10 flex items-center justify-between px-5 sm:px-10 pt-5 pb-3 border-b border-white/10">

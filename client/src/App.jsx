@@ -1,7 +1,7 @@
 // src/App.jsx
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, Suspense, lazy } from "react";
 import Player from "./components/Player.jsx";
-import AccountModal from "./components/AccountModal.jsx";
+const AccountModal = lazy(() => import("./components/AccountModal.jsx"));
 import { 
   Home, 
   Search, 
@@ -657,23 +657,27 @@ export default function App() {
       )}
 
       {/* AuraBeat Account Modal (Google Sign-In + Email/Phone, Independent of Spotify) */}
-      <AccountModal
-        isOpen={showAccountModal}
-        onClose={() => setShowAccountModal(false)}
-        user={user}
-        googleOAuthEnabled={googleOAuthEnabled}
-        googleFullOAuthEnabled={googleFullOAuthEnabled}
-        googleRedirectUri={googleRedirectUri}
-        googleAuthError={googleAuthError}
-        googleLinkPending={googleLinkPending}
-        onClearGooglePending={() => {
-          setGoogleAuthError(null);
-          setGoogleLinkPending(null);
-        }}
-        onAuthSuccess={handleAuthSuccess}
-        onLogout={handleLogout}
-        onUpdatePreferences={handleUpdatePreferences}
-      />
+      {showAccountModal && (
+        <Suspense fallback={null}>
+          <AccountModal
+            isOpen={showAccountModal}
+            onClose={() => setShowAccountModal(false)}
+            user={user}
+            googleOAuthEnabled={googleOAuthEnabled}
+            googleFullOAuthEnabled={googleFullOAuthEnabled}
+            googleRedirectUri={googleRedirectUri}
+            googleAuthError={googleAuthError}
+            googleLinkPending={googleLinkPending}
+            onClearGooglePending={() => {
+              setGoogleAuthError(null);
+              setGoogleLinkPending(null);
+            }}
+            onAuthSuccess={handleAuthSuccess}
+            onLogout={handleLogout}
+            onUpdatePreferences={handleUpdatePreferences}
+          />
+        </Suspense>
+      )}
 
       {/* Import Public Spotify Playlist Modal (No Spotify Login or Premium Required) */}
       {showSpotifyModal && (
@@ -832,21 +836,23 @@ export default function App() {
         <aside className="w-64 sm:w-72 lg:w-80 bg-[#0b101d] rounded-xl flex flex-col p-3 gap-3 flex-shrink-0 hidden md:flex border border-cyan-500/15">
           {/* Top Brand & Navigation Card */}
           <div className="bg-[#111829]/80 rounded-xl p-3 space-y-3 border border-white/5">
-            {/* AuraBeat Brand Logo */}
+            {/* JOYSON VIBES — AuraBeat Brand Logo */}
             <div className="flex items-center gap-2.5 px-2 py-1">
               <div className="w-8 h-8 rounded-full bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center text-slate-950 shadow-lg shadow-cyan-500/30 flex-shrink-0">
                 <Headphones className="w-4 h-4 fill-current stroke-[2.5]" />
               </div>
               <div className="min-w-0">
+                <div className="text-[10px] font-extrabold text-cyan-300 tracking-[0.16em] uppercase leading-tight truncate">
+                  JOYSON VIBES
+                </div>
                 <div className="flex items-center gap-1.5">
-                  <span className="text-base font-extrabold text-white tracking-tight">AuraBeat</span>
+                  <span className="text-base font-extrabold text-white tracking-tight leading-tight">AuraBeat</span>
                   <span className="text-[9px] px-1.5 py-0.2 rounded-md bg-cyan-500/20 text-cyan-300 font-bold uppercase tracking-wider">
                     SYNC
                   </span>
                 </div>
-                <div className="text-[10px] text-[#b3b3b3] font-medium flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3 text-cyan-400" />
-                  <span>Live Lyrics • AI Mood • Spotify</span>
+                <div className="text-[10px] text-[#b3b3b3] font-medium truncate">
+                  Feel every mood. Live every beat.
                 </div>
               </div>
             </div>
@@ -1014,7 +1020,7 @@ export default function App() {
         {/* Central Main Viewport */}
         <main className="flex-1 min-w-0 bg-[#0b101d] rounded-xl flex flex-col min-h-0 overflow-hidden relative border border-cyan-500/15">
           {/* Top Sticky Navigation Header Bar */}
-          <header className="h-16 px-3 sm:px-6 flex items-center justify-between z-30 bg-[#0b101d]/95 backdrop-blur-md border-b border-white/10 flex-shrink-0 gap-2 sm:gap-3">
+          <header className="h-16 px-3 sm:px-6 flex items-center justify-between z-30 bg-[#0b101d]/95 backdrop-blur-sm md:backdrop-blur-md border-b border-white/10 flex-shrink-0 gap-2 sm:gap-3">
             {/* Left: Back / Forward history arrows */}
             <div className="hidden sm:flex items-center gap-1.5 flex-shrink-0">
               <button 
@@ -1655,7 +1661,7 @@ export default function App() {
           </div>
 
           {/* Mobile Bottom Navigation Bar (Hidden on Desktop) */}
-          <nav className="md:hidden h-16 bg-[#121212]/95 backdrop-blur-lg border-t border-[#282828] flex items-center justify-around z-30 flex-shrink-0 px-2">
+          <nav className="md:hidden h-16 bg-[#121212]/95 backdrop-blur-sm border-t border-[#282828] flex items-center justify-around z-30 flex-shrink-0 px-2">
             <button
               onClick={() => setActiveTab("home")}
               className={`flex flex-col items-center gap-1 ${activeTab === "home" ? "text-[#1ed760]" : "text-[#b3b3b3]"}`}

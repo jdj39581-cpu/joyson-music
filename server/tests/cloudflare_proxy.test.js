@@ -347,3 +347,182 @@ test('Final security hardening: production loopback rejection, double-slash norm
     assert.equal(seenBody, undefined);
   }
 });
+
+test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, invalidation sync, quota exhaustion & missing KV fallback', async (t) => {
+  const { onRequest, buildYtKvKey } = await import(pathToFileURL(PROXY_FILE).href);
+  const origFetch = global.fetch;
+
+  const store = new Map();
+  let pendingBg = [];
+  const createContext = (request, env) => ({
+    request,
+    env,
+    waitUntil: (p) => pendingBg.push(p)
+  });
+  const flushBg = async () => {
+    await Promise.all(pendingBg);
+    pendingBg = [];
+  };
+
+  const mockKv = {
+    get: async (k) => (store.has(k) ? JSON.parse(store.get(k)) : null),
+    put: async (k, v) => { store.set(k, v); },
+    delete: async (k) => { store.delete(k); }
+  };
+
+  t.after(() => {
+    global.fetch = origFetch;
+  });
+
+  // 1. Key normalization keeps studio vs remix separate & strips noise tags
+  assert.equal(
+    buildYtKvKey('Sanam Re (Official Video)', 'Mithoon, Arijit Singh'),
+    buildYtKvKey('Sanam Re (From "Sanam Re") [4K]', 'Mithoon & Arijit Singh')
+  );
+  assert.notEqual(
+    buildYtKvKey('Kesariya', 'Arijit Singh'),
+    buildYtKvKey('Kesariya (Remix)', 'Arijit Singh')
+  );
+
+  // 2. Cache MISS -> calls Render -> populates shared KV asynchronously
+  let upstreamCalls = 0;
+  global.fetch = async () => {
+    upstreamCalls++;
+    return new Response(
+      JSON.stringify({
+        videoIds: ['dQw4w9WgXcQ', 'abc123DEF45'],
+        videoId: 'dQw4w9WgXcQ',
+        available: true,
+        cached: false,
+        quotaExceeded: false
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const missRes = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos?title=Sanam%20Re&artist=Mithoon%2C%20Arijit%20Singh'),
+      { YT_CACHE_KV: mockKv, PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(missRes.status, 200);
+  assert.equal(upstreamCalls, 1);
+  await flushBg();
+  assert.equal(store.size, 1);
+
+  // 3. Cache HIT (even when upstream would fail / quota exhausted!) -> serves directly from KV with 0 Render calls
+  global.fetch = async () => {
+    throw new Error('Upstream should NOT be called on KV hit');
+  };
+  const hitRes = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos?title=Sanam%20Re%20%5BOfficial%20Audio%5D&artist=Mithoon'),
+      { YT_CACHE_KV: mockKv, PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(hitRes.status, 200);
+  assert.equal(hitRes.headers.get('X-AuraBeat-Cache'), 'HIT-KV');
+  const hitBody = await hitRes.json();
+  assert.equal(hitBody.available, true);
+  assert.equal(hitBody.cached, true);
+  assert.equal(hitBody.cacheStatus, 'edge_kv_hit');
+  assert.deepEqual(hitBody.videoIds, ['dQw4w9WgXcQ', 'abc123DEF45']);
+
+  // 4. Quota-exceeded response for an UNCACHED track must NEVER be cached in KV
+  global.fetch = async () => new Response(
+    JSON.stringify({
+      videoIds: [],
+      videoId: null,
+      available: false,
+      quotaExceeded: true,
+      dailyQuotaExceeded: true,
+      reason: 'YOUTUBE_QUOTA_EXCEEDED'
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } }
+  );
+  const quotaRes = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos?title=BrandNewUncachedSong&artist=NewArtist'),
+      { YT_CACHE_KV: mockKv, PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(quotaRes.status, 200);
+  const quotaBody = await quotaRes.json();
+  assert.equal(quotaBody.quotaExceeded, true);
+  await flushBg();
+  assert.equal(store.has(buildYtKvKey('BrandNewUncachedSong', 'NewArtist')), false, 'Quota failure must NEVER poison KV');
+
+  // 5. Invalidating a bad video ID removes only that ID (preserving remaining candidate), then deletes entry when empty
+  global.fetch = async () => new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+  const inv1 = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos/invalidate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Sanam Re', artist: 'Mithoon', videoId: 'dQw4w9WgXcQ' })
+      }),
+      { YT_CACHE_KV: mockKv, PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(inv1.status, 200);
+  await flushBg();
+  const after1 = JSON.parse(store.get(buildYtKvKey('Sanam Re', 'Mithoon')));
+  assert.deepEqual(after1.videoIds, ['abc123DEF45']);
+
+  // Backend 400 must NOT mutate KV
+  global.fetch = async () => new Response(JSON.stringify({ error: 'bad request' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+  const invBad = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos/invalidate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Sanam Re', artist: 'Mithoon', videoId: 'abc123DEF45' })
+      }),
+      { YT_CACHE_KV: mockKv, PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(invBad.status, 400);
+  await flushBg();
+  assert.equal(store.has(buildYtKvKey('Sanam Re', 'Mithoon')), true);
+
+  // Removing the last valid ID deletes the KV entry cleanly
+  global.fetch = async () => new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos/invalidate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Sanam Re', artist: 'Mithoon', videoId: 'abc123DEF45' })
+      }),
+      { YT_CACHE_KV: mockKv, PROXY_SECRET: 's' }
+    )
+  );
+  await flushBg();
+  assert.equal(store.has(buildYtKvKey('Sanam Re', 'Mithoon')), false);
+
+  // 6. Missing KV binding OR throwing KV read gracefully falls through to Render
+  global.fetch = async () => new Response(JSON.stringify({ videoIds: ['xyz987ABC12'], available: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  const noKvRes = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos?title=NoKvSong&artist=Artist'),
+      { PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(noKvRes.status, 200);
+  assert.deepEqual((await noKvRes.json()).videoIds, ['xyz987ABC12']);
+
+  const brokenKv = {
+    get: async () => { throw new Error('KV quota exceeded'); },
+    put: async () => { throw new Error('KV write limit reached'); }
+  };
+  const brokenKvRes = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos?title=BrokenKvSong&artist=Artist'),
+      { YT_CACHE_KV: brokenKv, PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(brokenKvRes.status, 200);
+  await flushBg();
+});
