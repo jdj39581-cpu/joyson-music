@@ -130,11 +130,17 @@ export async function onRequest(context) {
 
   // 1. Free-tier Cloudflare Workers KV shared lookup (serves verified IDs even if Render sleeps or YouTube quota is hit)
   let lookupKvKey = null;
+  let kvCacheHeader = 'MISS-KV-UNBOUND';
   if (isCandidateLookup) {
     const title = incomingUrl.searchParams.get('title') || '';
     const artist = incomingUrl.searchParams.get('artist') || '';
     lookupKvKey = buildYtKvKey(title, artist);
-    if (kv && lookupKvKey) {
+    if (!kv) {
+      kvCacheHeader = 'MISS-KV-UNBOUND';
+    } else if (!lookupKvKey) {
+      kvCacheHeader = 'MISS-KV-SKIPPED';
+    } else {
+      kvCacheHeader = 'MISS-KV-SKIPPED';
       try {
         const cached = await kv.get(lookupKvKey, { type: 'json' });
         const videoIds = getValidVideoIds(cached?.videoIds);
@@ -168,8 +174,9 @@ export async function onRequest(context) {
             }
           );
         }
-      } catch (e) {
-        // Gracefully fall through to Render if KV read fails or hits free-tier limits
+      } catch (err) {
+        kvCacheHeader = 'MISS-KV-ERROR';
+        console.error('YT KV read failed:', err?.name || 'Error', err?.message || '');
       }
     }
   }
@@ -239,15 +246,17 @@ export async function onRequest(context) {
     );
   }
 
-  // 2. Populate shared KV asynchronously on verified Render cache miss (never cache empty or quota-exceeded responses!)
-  if (isCandidateLookup && kv && lookupKvKey && upstream.ok) {
-    const contentType = upstream.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const clonedForCache = upstream.clone();
-      runInBackground(
-        context,
-        (async () => {
-          const data = await clonedForCache.json();
+  // 2. Single-read KV population for GET /api/candidate-videos (avoids Workers clone()/tee() + waitUntil() race)
+  let responseBody = upstream.body;
+  if (isCandidateLookup) {
+    const rawText = await upstream.text();
+    responseBody = rawText;
+
+    if (kv && lookupKvKey && upstream.ok) {
+      const contentType = upstream.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        try {
+          const data = JSON.parse(rawText);
           if (data && data.available && !data.quotaExceeded) {
             const videoIds = getValidVideoIds(data.videoIds);
             if (videoIds.length > 0 && typeof kv.put === 'function') {
@@ -256,10 +265,14 @@ export async function onRequest(context) {
                 JSON.stringify({ videoIds, savedAt: Date.now() }),
                 { expirationTtl: YT_KV_TTL_SECONDS }
               );
+              kvCacheHeader = 'MISS-KV-STORED';
             }
           }
-        })()
-      );
+        } catch (err) {
+          kvCacheHeader = 'MISS-KV-ERROR';
+          console.error('YT KV write failed:', err?.name || 'Error', err?.message || '');
+        }
+      }
     }
   }
 
@@ -299,7 +312,11 @@ export async function onRequest(context) {
     responseHeaders.append('Set-Cookie', cookie);
   }
 
-  return new Response(upstream.body, {
+  if (isCandidateLookup) {
+    responseHeaders.set('X-AuraBeat-Cache', kvCacheHeader);
+  }
+
+  return new Response(responseBody, {
     status: upstream.status,
     statusText: upstream.statusText,
     headers: responseHeaders

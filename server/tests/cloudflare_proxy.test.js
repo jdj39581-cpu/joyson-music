@@ -407,9 +407,13 @@ test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, i
     )
   );
   assert.equal(missRes.status, 200);
+  assert.equal(missRes.headers.get('X-AuraBeat-Cache'), 'MISS-KV-STORED');
   assert.equal(upstreamCalls, 1);
-  await flushBg();
+  // Single-read write already completed synchronously before returning (no waitUntil clone race!)
   assert.equal(store.size, 1);
+  const missBody = await missRes.json();
+  assert.deepEqual(missBody.videoIds, ['dQw4w9WgXcQ', 'abc123DEF45']);
+  assert.equal(missBody.available, true);
 
   // 3. Cache HIT (even when upstream would fail / quota exhausted!) -> serves directly from KV with 0 Render calls
   global.fetch = async () => {
@@ -448,10 +452,42 @@ test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, i
     )
   );
   assert.equal(quotaRes.status, 200);
+  assert.equal(quotaRes.headers.get('X-AuraBeat-Cache'), 'MISS-KV-SKIPPED');
   const quotaBody = await quotaRes.json();
   assert.equal(quotaBody.quotaExceeded, true);
   await flushBg();
   assert.equal(store.has(buildYtKvKey('BrandNewUncachedSong', 'NewArtist')), false, 'Quota failure must NEVER poison KV');
+
+  // Empty-videoIds non-quota response is also skipped cleanly
+  global.fetch = async () => new Response(
+    JSON.stringify({ videoIds: [], videoId: null, available: false, quotaExceeded: false }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } }
+  );
+  const emptyRes = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos?title=NoVideoFoundTrack&artist=Nobody'),
+      { YT_CACHE_KV: mockKv, PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(emptyRes.status, 200);
+  assert.equal(emptyRes.headers.get('X-AuraBeat-Cache'), 'MISS-KV-SKIPPED');
+  assert.equal(store.has(buildYtKvKey('NoVideoFoundTrack', 'Nobody')), false);
+
+  // Original upstream headers & status are preserved on GET /api/candidate-videos
+  global.fetch = async () => new Response(
+    JSON.stringify({ videoIds: ['hdr123ABC45'], available: true, quotaExceeded: false }),
+    { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Render-Origin-Server': 'Render' } }
+  );
+  const hdrRes = await onRequest(
+    createContext(
+      new Request('https://joyson-vibes.com/api/candidate-videos?title=HeaderCheckSong&artist=Tester'),
+      { YT_CACHE_KV: mockKv, PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(hdrRes.status, 200);
+  assert.equal(hdrRes.headers.get('X-Render-Origin-Server'), 'Render');
+  assert.equal(hdrRes.headers.get('Content-Type'), 'application/json; charset=utf-8');
+  assert.equal(hdrRes.headers.get('X-AuraBeat-Cache'), 'MISS-KV-STORED');
 
   // 5. Invalidating a bad video ID removes only that ID (preserving remaining candidate), then deletes entry when empty
   global.fetch = async () => new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -511,18 +547,29 @@ test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, i
     )
   );
   assert.equal(noKvRes.status, 200);
+  assert.equal(noKvRes.headers.get('X-AuraBeat-Cache'), 'MISS-KV-UNBOUND');
   assert.deepEqual((await noKvRes.json()).videoIds, ['xyz987ABC12']);
 
   const brokenKv = {
     get: async () => { throw new Error('KV quota exceeded'); },
     put: async () => { throw new Error('KV write limit reached'); }
   };
-  const brokenKvRes = await onRequest(
-    createContext(
-      new Request('https://joyson-vibes.com/api/candidate-videos?title=BrokenKvSong&artist=Artist'),
-      { YT_CACHE_KV: brokenKv, PROXY_SECRET: 's' }
-    )
-  );
-  assert.equal(brokenKvRes.status, 200);
-  await flushBg();
+  const origConsoleError = console.error;
+  const loggedErrors = [];
+  console.error = (...args) => loggedErrors.push(args.join(' '));
+  try {
+    const brokenKvRes = await onRequest(
+      createContext(
+        new Request('https://joyson-vibes.com/api/candidate-videos?title=BrokenKvSong&artist=Artist'),
+        { YT_CACHE_KV: brokenKv, PROXY_SECRET: 's' }
+      )
+    );
+    assert.equal(brokenKvRes.status, 200);
+    assert.equal(brokenKvRes.headers.get('X-AuraBeat-Cache'), 'MISS-KV-ERROR');
+    assert.deepEqual((await brokenKvRes.json()).videoIds, ['xyz987ABC12']);
+    assert.ok(loggedErrors.some(msg => msg.includes('YT KV read failed')));
+    assert.ok(loggedErrors.some(msg => msg.includes('YT KV write failed')));
+  } finally {
+    console.error = origConsoleError;
+  }
 });
