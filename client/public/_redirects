@@ -1,2 +1,0 @@
-# Cloudflare Pages SPA fallback (Functions under /functions/api/* take precedence over _redirects)
-/*    /index.html   200

@@ -397,7 +397,7 @@ app.get('/api/auth/google/login', (req, res) => {
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
   if (!clientId || !clientSecret) {
     const returnUrl = getBaseUrl(req);
-    return res.redirect(`${returnUrl}/?google_error=${encodeURIComponent('Google OAuth requires GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in server .env.')}`);
+    return res.redirect(`${returnUrl}/?google_error=${encodeURIComponent('Google Sign-In is temporarily unavailable. Please sign in with email or password instead.')}`);
   }
 
   prunePendingStates(pendingGoogleStates);
@@ -491,7 +491,7 @@ app.post('/api/auth/google', async (req, res) => {
     return res.status(400).json({ error: 'Google ID token credential is required.' });
   }
   if (!process.env.GOOGLE_CLIENT_ID) {
-    return res.status(503).json({ error: 'Google Sign-In is not configured on this server (missing GOOGLE_CLIENT_ID).' });
+    return res.status(503).json({ error: 'Google Sign-In is temporarily unavailable. Please try again later.' });
   }
 
   try {

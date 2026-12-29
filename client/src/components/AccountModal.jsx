@@ -321,21 +321,18 @@ export default function AccountModal({
                 <span>Continue with Google</span>
               </button>
               <p className="text-[10px] text-slate-400 text-center leading-relaxed">
-                New Google users are registered automatically. Connect your Spotify account separately inside AuraBeat.
+                New Google users are registered automatically. No Spotify account or Premium subscription required.
               </p>
 
               {showGoogleConfigInfo && !googleFullOAuthEnabled && (
-                <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/30 text-[11px] text-amber-200 space-y-1.5">
+                <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/30 text-[11px] text-amber-200 space-y-1">
                   <p className="font-bold flex items-center gap-1.5">
                     <AlertCircle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
-                    <span>Google OAuth Not Configured Yet</span>
+                    <span>Google Sign-In is temporarily unavailable</span>
                   </p>
                   <p className="text-amber-100/80 leading-relaxed">
-                    Add <code className="text-cyan-300">GOOGLE_CLIENT_ID</code> and <code className="text-cyan-300">GOOGLE_CLIENT_SECRET</code> to your server <code className="text-cyan-300">.env</code> and register this redirect URI in Google Cloud Console:
+                    Please try again later, or sign in / create an account with your email or phone number below.
                   </p>
-                  <code className="block bg-black/50 p-1.5 rounded text-[10px] text-cyan-300 font-mono break-all select-all">
-                    {googleRedirectUri || "http://127.0.0.1:4000/api/auth/google/callback"}
-                  </code>
                 </div>
               )}
             </div>

@@ -572,4 +572,43 @@ test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, i
   } finally {
     console.error = origConsoleError;
   }
+
+  // 7. Upstream non-JSON 429 / Cloudflare Managed Challenge HTML is normalized to structured JSON
+  global.fetch = async () => new Response(
+    '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>window._cf_chl_opt</body></html>',
+    {
+      status: 429,
+      headers: {
+        'Content-Type': 'text/html; charset=UTF-8',
+        'Retry-After': '15'
+      }
+    }
+  );
+  const chalRes = await onRequest(
+    createContext(
+      new Request('https://joyson-music.pages.dev/api/auth/me'),
+      { PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(chalRes.status, 429);
+  assert.equal(chalRes.headers.get('Content-Type'), 'application/json; charset=utf-8');
+  assert.equal(chalRes.headers.get('Retry-After'), '15');
+  const chalBody = await chalRes.json();
+  assert.equal(chalBody.code, 'BACKEND_CHALLENGE');
+  assert.equal(chalBody.retryAfter, 15);
+  assert.ok(chalBody.error.toLowerCase().includes('rate-limited'));
+
+  global.fetch = async () => new Response('Too Many Requests', {
+    status: 429,
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+  });
+  const plain429Res = await onRequest(
+    createContext(
+      new Request('https://joyson-music.pages.dev/api/health'),
+      { PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(plain429Res.status, 429);
+  const plain429Body = await plain429Res.json();
+  assert.equal(plain429Body.code, 'BACKEND_RATE_LIMITED');
 });

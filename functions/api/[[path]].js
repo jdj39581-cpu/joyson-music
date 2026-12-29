@@ -248,13 +248,45 @@ export async function onRequest(context) {
 
   // 2. Single-read KV population for GET /api/candidate-videos (avoids Workers clone()/tee() + waitUntil() race)
   let responseBody = upstream.body;
+  const upstreamContentType = (upstream.headers.get('content-type') || '').toLowerCase();
+
+  // Gracefully normalize upstream HTML rate-limit / bot-challenge pages into structured JSON errors
+  // so the frontend never crashes trying to parse "Just a moment..." HTML as JSON.
+  if (
+    !upstream.ok &&
+    (upstream.status === 429 || upstream.status === 503) &&
+    !upstreamContentType.includes('application/json')
+  ) {
+    const errText = await upstream.text();
+    const isChallenge = /just a moment|cf_chl_opt|challenge-platform/i.test(errText);
+    const retryAfter = upstream.headers.get('retry-after');
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    if (retryAfter) headers.set('Retry-After', retryAfter);
+    if (isCandidateLookup) {
+      headers.set('X-AuraBeat-Cache', kvCacheHeader);
+    }
+    return new Response(
+      JSON.stringify({
+        error: upstream.status === 429
+          ? 'The music server is temporarily rate-limited. Please wait a moment and try again.'
+          : 'The music server is temporarily unavailable. Please try again shortly.',
+        code: isChallenge ? 'BACKEND_CHALLENGE' : (upstream.status === 429 ? 'BACKEND_RATE_LIMITED' : 'BACKEND_UNAVAILABLE'),
+        status: upstream.status,
+        retryAfter: retryAfter ? Number(retryAfter) || null : null
+      }),
+      { status: upstream.status, headers }
+    );
+  }
+
   if (isCandidateLookup) {
     const rawText = await upstream.text();
     responseBody = rawText;
 
     if (kv && lookupKvKey && upstream.ok) {
-      const contentType = upstream.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
+      if (upstreamContentType.includes('application/json')) {
         try {
           const data = JSON.parse(rawText);
           if (data && data.available && !data.quotaExceeded) {

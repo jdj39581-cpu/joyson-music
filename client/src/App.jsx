@@ -148,6 +148,7 @@ export default function App() {
   const [spotifyImportError, setSpotifyImportError] = useState(null);
   const [spotifyImportSummary, setSpotifyImportSummary] = useState(null);
   const [serverWaking, setServerWaking] = useState(false);
+  const [serverStatusError, setServerStatusError] = useState(null);
 
   const refreshAuthSession = async () => {
     try {
@@ -201,26 +202,37 @@ export default function App() {
     refreshAuthSession();
   }, []);
 
-  // Non-blocking backend wake-up indicator (only shows if /api/health takes >2.5s; never blocks initial UI)
-  useEffect(() => {
-    let cancelled = false;
-    const controller = new AbortController();
+  // Non-blocking backend wake-up & health check (only shows if /api/health takes >2.5s or fails; never blocks initial UI)
+  const checkServerHealth = async (signal) => {
+    let settled = false;
     const timer = setTimeout(() => {
-      if (!cancelled) setServerWaking(true);
+      if (!settled && !signal?.aborted) setServerWaking(true);
     }, 2500);
 
-    fetch("/api/health", { signal: controller.signal, cache: "no-store" })
-      .catch(() => {})
-      .finally(() => {
-        clearTimeout(timer);
-        if (!cancelled) setServerWaking(false);
-      });
-
-    return () => {
-      cancelled = true;
+    try {
+      const res = await fetch("/api/health", { signal, cache: "no-store" });
+      if (res.ok) {
+        setServerStatusError(null);
+      } else if (res.status === 429) {
+        setServerStatusError("The music server is temporarily rate-limited. Cached songs and your saved library still work.");
+      } else {
+        setServerStatusError("The music server is temporarily unavailable. Saved playlists are still ready.");
+      }
+    } catch (err) {
+      if (err?.name !== "AbortError") {
+        setServerStatusError("Could not reach the music server right now. Check your connection and retry.");
+      }
+    } finally {
+      settled = true;
       clearTimeout(timer);
-      controller.abort();
-    };
+      if (!signal?.aborted) setServerWaking(false);
+    }
+  };
+
+  useEffect(() => {
+    const controller = new AbortController();
+    checkServerHealth(controller.signal);
+    return () => controller.abort();
   }, []);
 
   const handleAuthSuccess = async () => {
@@ -1023,14 +1035,18 @@ export default function App() {
           <header className="h-16 px-3 sm:px-6 flex items-center justify-between z-30 bg-[#0b101d]/95 backdrop-blur-sm md:backdrop-blur-md border-b border-white/10 flex-shrink-0 gap-2 sm:gap-3">
             {/* Left: Back / Forward history arrows */}
             <div className="hidden sm:flex items-center gap-1.5 flex-shrink-0">
-              <button 
+              <button
+                type="button"
+                aria-label="Go back"
                 onClick={() => window.history.back()} 
                 className="w-8 h-8 rounded-full bg-black/60 hover:bg-black text-[#b3b3b3] hover:text-white flex items-center justify-center transition-all"
                 title="Go Back"
               >
                 <ChevronLeft className="w-5 h-5" />
               </button>
-              <button 
+              <button
+                type="button"
+                aria-label="Go forward"
                 onClick={() => window.history.forward()} 
                 className="w-8 h-8 rounded-full bg-black/60 hover:bg-black text-[#b3b3b3] hover:text-white flex items-center justify-center transition-all hidden md:flex"
                 title="Go Forward"
@@ -1058,6 +1074,7 @@ export default function App() {
                   {searchQuery && (
                     <button
                       type="button"
+                      aria-label="Clear search"
                       onClick={() => { setSearchQuery(""); setSearchResults([]); setShowSearchDropdown(false); }}
                       className="p-1 text-[#b3b3b3] hover:text-white"
                     >
@@ -1066,6 +1083,7 @@ export default function App() {
                   )}
                   <button
                     type="button"
+                    aria-label="Search by voice"
                     onClick={handleVoiceSearch}
                     className={`p-1.5 rounded-full transition-all ${isListening ? "bg-rose-500 text-white animate-pulse" : "text-[#b3b3b3] hover:text-white hover:bg-[#333333]"}`}
                     title="Search by Voice"
@@ -1154,6 +1172,8 @@ export default function App() {
 
               {/* Mobile QR Button (desktop/tablet header; mobile bottom nav already includes it) */}
               <button
+                type="button"
+                aria-label="Open on phone using QR code"
                 onClick={() => setShowMobileModal(true)}
                 className="hidden sm:flex px-3 py-1.5 bg-[#161e31] hover:bg-[#1e2942] rounded-full text-xs font-bold text-white items-center gap-1.5 transition-all border border-white/10"
                 title="Scan QR to open on your phone"
@@ -1164,6 +1184,8 @@ export default function App() {
 
               {/* AuraBeat Account Sign-In / Profile Pill */}
               <button
+                type="button"
+                aria-label={user ? `Account menu for ${user.name}` : "Sign in or create account"}
                 onClick={() => setShowAccountModal(true)}
                 className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-bold transition-all border ${
                   user
@@ -1202,6 +1224,35 @@ export default function App() {
             >
               <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-300 flex-shrink-0" />
               <span>Waking up the music server… Saved library is ready while search, lyrics, and sign-in connect.</span>
+            </div>
+          )}
+
+          {!serverWaking && serverStatusError && (
+            <div
+              role="alert"
+              className="mx-3 sm:mx-6 mt-2.5 px-3.5 py-2 rounded-xl bg-amber-950/50 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-100 flex-shrink-0"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                <span>{serverStatusError}</span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={() => checkServerHealth()}
+                  className="px-2.5 py-1 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold transition-colors"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss server status notice"
+                  onClick={() => setServerStatusError(null)}
+                  className="p-1 text-amber-200/80 hover:text-white rounded-lg"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           )}
 

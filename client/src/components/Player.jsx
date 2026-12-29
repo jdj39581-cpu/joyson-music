@@ -3028,6 +3028,8 @@ export default function Player({
               <Heart className={`w-4 h-4 ${isCurrentLiked ? "fill-cyan-400 text-cyan-400" : ""}`} />
             </button>
             <button
+              type="button"
+              aria-label="Add current song to playlist"
               onClick={() => setTrackForPlaylistModal(activeTrack)}
               className="p-1.5 text-slate-400 hover:text-white transition-colors"
               title="Add to Playlist"
@@ -3040,6 +3042,9 @@ export default function Player({
           <div className="flex flex-col items-center justify-center w-2/4 max-w-xl gap-1">
             <div className="flex items-center gap-4">
               <button
+                type="button"
+                aria-label="Toggle shuffle"
+                aria-pressed={isShuffle}
                 onClick={handleShuffle}
                 className={`p-1.5 transition-colors ${isShuffle ? "text-cyan-300" : "text-slate-400 hover:text-white"}`}
                 title="Shuffle"
@@ -3048,6 +3053,8 @@ export default function Player({
               </button>
 
               <button
+                type="button"
+                aria-label="Previous track"
                 onClick={handlePrevTrack}
                 className="p-1.5 text-slate-300 hover:text-white transition-colors"
                 title="Previous"
@@ -3056,6 +3063,8 @@ export default function Player({
               </button>
 
               <button
+                type="button"
+                aria-label={isPlaying ? "Pause playback" : "Start playback"}
                 onClick={togglePlay}
                 className="w-9 h-9 rounded-full bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 flex items-center justify-center hover:scale-105 active:scale-95 transition-transform shadow-[0_0_20px_rgba(34,211,238,0.45)]"
                 title={isPlaying ? "Pause" : "Play"}
@@ -3068,6 +3077,8 @@ export default function Player({
               </button>
 
               <button
+                type="button"
+                aria-label="Next track"
                 onClick={handleNextTrack}
                 className="p-1.5 text-slate-300 hover:text-white transition-colors"
                 title="Next"
@@ -3076,6 +3087,9 @@ export default function Player({
               </button>
 
               <button
+                type="button"
+                aria-label="Toggle repeat"
+                aria-pressed={isRepeat}
                 onClick={() => setIsRepeat(!isRepeat)}
                 className={`p-1.5 transition-colors ${isRepeat ? "text-cyan-300" : "text-slate-400 hover:text-white"}`}
                 title="Repeat"
@@ -3086,8 +3100,9 @@ export default function Player({
 
             <div className="flex items-center gap-2.5 w-full text-[11px] font-mono text-slate-400">
               <span className="w-10 text-right text-cyan-200">{formatTime(currentTime)}</span>
-              <input 
+              <input
                 type="range"
+                aria-label="Seek playback position"
                 min="0"
                 max={duration && duration > 0 ? duration : 0}
                 step="0.5"
@@ -3107,6 +3122,8 @@ export default function Player({
           {/* Right Column: Live Lyrics, Queue, Speed, WakeLock, Volume */}
           <div className="flex items-center justify-end gap-2.5 w-1/4 min-w-[210px]">
             <button
+              type="button"
+              aria-label="Open synchronized lyrics"
               onClick={() => {
                 if (!showLyrics) {
                   setShowLyrics(true);
@@ -3125,6 +3142,8 @@ export default function Player({
             </button>
 
             <button
+              type="button"
+              aria-label="Open playback queue"
               onClick={() => setShowQueueModal(true)}
               className="p-1.5 text-slate-400 hover:text-white transition-colors"
               title="Queue"
@@ -3133,6 +3152,8 @@ export default function Player({
             </button>
 
             <button
+              type="button"
+              aria-label={`Change playback speed, currently ${playbackSpeed}x`}
               onClick={handleSpeedCycle}
               className="px-2 py-0.5 rounded text-[11px] font-bold text-slate-300 hover:text-white bg-white/10 transition-colors"
               title="Playback Speed"
@@ -3141,6 +3162,9 @@ export default function Player({
             </button>
 
             <button
+              type="button"
+              aria-label="Toggle keep screen awake"
+              aria-pressed={wakeLockActive}
               onClick={toggleWakeLock}
               className={`p-1.5 rounded transition-colors ${wakeLockActive ? "text-cyan-300" : "text-slate-400 hover:text-white"}`}
               title="Keep Screen Awake (Continuous Play)"
@@ -3149,11 +3173,17 @@ export default function Player({
             </button>
 
             <div className="flex items-center gap-1.5">
-              <button onClick={toggleMute} className="text-slate-300 hover:text-white">
+              <button
+                type="button"
+                aria-label={isMuted || volume === 0 ? "Unmute audio" : "Mute audio"}
+                onClick={toggleMute}
+                className="text-slate-300 hover:text-white"
+              >
                 {isMuted || volume === 0 ? <VolumeX className="w-4 h-4 text-rose-400" /> : <Volume2 className="w-4 h-4" />}
               </button>
-              <input 
+              <input
                 type="range"
+                aria-label="Volume"
                 min="0"
                 max="1"
                 step="0.05"
