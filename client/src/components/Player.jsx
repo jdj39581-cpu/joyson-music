@@ -51,6 +51,7 @@ import {
   AlertCircle
 } from "lucide-react";
 import LyricsTheater from "./LyricsTheater.jsx";
+import { publicApiFetch } from "../utils/apiClient.js";
 
 function parseDurationToSeconds(durationStr, durationSeconds, durationMs) {
   if (typeof durationSeconds === "number" && durationSeconds > 5) return durationSeconds;
@@ -1523,7 +1524,7 @@ export default function Player({
     if (effectiveLyricsLanguage) params.set("language", String(effectiveLyricsLanguage));
     if (durSec) params.set("duration", String(durSec));
 
-    fetch(`/api/lyrics?${params.toString()}`, { signal: controller.signal })
+    publicApiFetch(`/api/lyrics?${params.toString()}`, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) {
           throw new Error(res.status === 429 ? "Lyrics provider rate limit reached. Please retry shortly." : `Lyrics request failed (HTTP ${res.status}).`);
@@ -1788,7 +1789,7 @@ export default function Player({
 
     if (!videoId) {
       try {
-        const res = await fetch(`/api/candidate-videos?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`);
+        const res = await publicApiFetch(`/api/candidate-videos?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`);
         if (playReqId !== activePlayRequestIdRef.current) return; // Superseded by newer song selection!
         if (res.ok) {
           const data = await res.json();
@@ -2180,7 +2181,7 @@ export default function Player({
 
     try {
       const existingTitles = tracks.map(t => t.title);
-      const res = await fetch("/api/more-tracks", {
+      const res = await publicApiFetch("/api/more-tracks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mood: mood || vibeTitle, existingTitles, page: requestPage })
@@ -2390,14 +2391,14 @@ export default function Player({
       return shuffled;
     });
 
-    fetch("/api/playlist", {
+    publicApiFetch("/api/playlist", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ mood: mood || vibeTitle, shuffle: true }),
     })
-    .then(res => res.json())
+    .then(res => (res.ok ? res.json() : null))
     .then(data => {
-      if (data.tracks && data.tracks.length > 0) {
+      if (data && data.tracks && data.tracks.length > 0) {
         setTracks(prev => {
           const newSet = new Set(data.tracks.map(t => (t.title || '').toLowerCase().replace(/[^a-z0-9]/g, '')));
           const nonDupes = prev.filter(t => !newSet.has((t.title || '').toLowerCase().replace(/[^a-z0-9]/g, '')));

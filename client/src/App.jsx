@@ -1,6 +1,7 @@
 // src/App.jsx
 import React, { useState, useEffect, useRef, Suspense, lazy } from "react";
 import Player from "./components/Player.jsx";
+import { publicApiFetch } from "./utils/apiClient.js";
 const AccountModal = lazy(() => import("./components/AccountModal.jsx"));
 import { 
   Home, 
@@ -210,11 +211,16 @@ export default function App() {
     }, 2500);
 
     try {
-      const res = await fetch("/api/health", { signal, cache: "no-store" });
+      const res = await publicApiFetch("/api/health", { signal, cache: "no-store" });
       if (res.ok) {
         setServerStatusError(null);
       } else if (res.status === 429) {
-        setServerStatusError("The music server is temporarily rate-limited. Cached songs and your saved library still work.");
+        const errBody = await res.json().catch(() => ({}));
+        setServerStatusError(
+          errBody?.code === "BACKEND_CHALLENGE"
+            ? "Both primary and backup routes to the music server are temporarily limited. Cached songs and your saved library still work."
+            : "The music server is temporarily rate-limited. Cached songs and your saved library still work."
+        );
       } else {
         setServerStatusError("The music server is temporarily unavailable. Saved playlists are still ready.");
       }
@@ -275,7 +281,7 @@ export default function App() {
     setSpotifyImportError(null);
 
     try {
-      const res = await fetch("/api/spotify/import", {
+      const res = await publicApiFetch("/api/spotify/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: targetUrl })
@@ -530,7 +536,7 @@ export default function App() {
     setActiveTab("home");
 
     try {
-      const response = await fetch("/api/playlist", {
+      const response = await publicApiFetch("/api/playlist", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mood }),
@@ -1240,7 +1246,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => checkServerHealth()}
-                  className="px-2.5 py-1 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold transition-colors"
+                  className="min-h-[36px] sm:min-h-0 px-3 py-1.5 sm:py-1 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold transition-colors cursor-pointer"
                 >
                   Retry
                 </button>
