@@ -12,6 +12,7 @@ const path = require('path');
 const {
   analyzeMoodAndRecommend,
   getMoreTracks,
+  getMoreTracksPage,
   getCandidateVideoIds,
   invalidateCachedVideoId,
   getYouTubeQuotaStatus,
@@ -1003,14 +1004,20 @@ app.post('/api/playlist', async (req, res) => {
 });
 
 app.post('/api/more-tracks', async (req, res) => {
-  const { mood, existingTitles } = req.body || {};
+  const { mood, existingTitles, page } = req.body || {};
   if (!mood) {
     return res.status(400).json({ error: 'Mood is required' });
   }
 
   try {
-    const newTracks = await getMoreTracks(mood, existingTitles || []);
-    res.json({ tracks: newTracks });
+    const result = await getMoreTracksPage(mood, existingTitles || [], page);
+    res.json({
+      tracks: result.tracks,
+      hasMore: result.hasMore,
+      nextPage: result.nextPage,
+      sourceExhausted: result.sourceExhausted,
+      totalQueries: result.totalQueries
+    });
   } catch (err) {
     console.error('Error handling /api/more-tracks:', err);
     res.status(500).json({ error: 'Failed to load more tracks' });

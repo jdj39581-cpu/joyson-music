@@ -64,6 +64,15 @@ function parseDurationToSeconds(durationStr, durationSeconds, durationMs) {
   return null;
 }
 
+function normalizeTrackTitleKey(str) {
+  const base = String(str || "")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\[[^\]]*\]/g, " ");
+  return (base.match(/[\p{L}\p{M}\p{N}]/gu) || []).join("");
+}
+
 // Per-browser YouTube video ID cache (Render Free tier loses server disk/RAM on restarts!)
 // Bounded to 300 tracks, 30-day TTL, evicted automatically on YouTube IFrame error.
 const LOCAL_YT_CACHE_KEY = "aurabeat_yt_video_cache_v1";
@@ -789,6 +798,13 @@ export default function Player({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
   const [autoLoadingMore, setAutoLoadingMore] = useState(false);
+  const [hasMoreTracks, setHasMoreTracks] = useState(true);
+  const [moreTracksError, setMoreTracksError] = useState("");
+  const [pauseAutoLoadMore, setPauseAutoLoadMore] = useState(false);
+  const moreTracksPageRef = useRef(0);
+  const inFlightMoreTracksRef = useRef(false);
+  const moreTracksCooldownUntilRef = useRef(0);
+  const playlistEpochRef = useRef(0);
 
   // Audio Mode & Speed
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
@@ -1260,6 +1276,14 @@ export default function Player({
     }
 
     setTracks(nextTracks);
+    playlistEpochRef.current += 1;
+    moreTracksPageRef.current = 0;
+    inFlightMoreTracksRef.current = false;
+    moreTracksCooldownUntilRef.current = 0;
+    setHasMoreTracks(true);
+    setMoreTracksError("");
+    setPauseAutoLoadMore(false);
+    setAutoLoadingMore(false);
     const firstTrack = nextTracks[0] || null;
     setCurrentTrack(firstTrack);
     setCurrentTrackIndex(0);
@@ -2137,42 +2161,96 @@ export default function Player({
     });
   };
 
-  const loadMoreSongs = async () => {
-    if (autoLoadingMore) return;
+  const loadMoreSongs = async (isManual = false) => {
+    if (inFlightMoreTracksRef.current || autoLoadingMore) return;
+    if (!hasMoreTracks) return;
+    if (!isManual && (pauseAutoLoadMore || moreTracksError || Date.now() < moreTracksCooldownUntilRef.current)) {
+      return;
+    }
     // Strict isolation: Never inject foreign or random songs into an authentic Spotify or custom playlist
     if (playlist?.isSpotify || playlist?.id?.startsWith('spotify_') || genre === "Official Spotify Hits" || genre === "Spotify Playlist") {
       return;
     }
+
+    const requestEpoch = playlistEpochRef.current;
+    const requestPage = moreTracksPageRef.current;
+    inFlightMoreTracksRef.current = true;
     setAutoLoadingMore(true);
+    setMoreTracksError("");
+
     try {
       const existingTitles = tracks.map(t => t.title);
       const res = await fetch("/api/more-tracks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mood: mood || vibeTitle, existingTitles })
+        body: JSON.stringify({ mood: mood || vibeTitle, existingTitles, page: requestPage })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.tracks && data.tracks.length > 0) {
-          setTracks(prev => {
-            const existingKeys = new Set(prev.map(t => (t.title || '').toLowerCase().replace(/[^a-z0-9]/g, '')));
-            const genuinelyNew = data.tracks.filter(t => {
-              const k = (t.title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-              if (!k || existingKeys.has(k)) return false;
-              existingKeys.add(k);
-              return true;
-            });
-            if (genuinelyNew.length > 0) {
-              return [...prev, ...genuinelyNew];
-            }
-            return prev;
+
+      if (requestEpoch !== playlistEpochRef.current) return;
+
+      if (!res.ok) {
+        moreTracksCooldownUntilRef.current = Date.now() + 4000;
+        setMoreTracksError(
+          res.status === 429
+            ? "Too many requests right now. Please wait a moment and retry."
+            : "Could not load more tracks right now."
+        );
+        return;
+      }
+
+      const data = await res.json();
+      if (requestEpoch !== playlistEpochRef.current) return;
+
+      const incomingTracks = Array.isArray(data.tracks) ? data.tracks : [];
+      const backendHasMore =
+        typeof data.hasMore === "boolean" ? data.hasMore : !data.sourceExhausted;
+      const nextPage =
+        typeof data.nextPage === "number" ? data.nextPage : requestPage + 1;
+
+      moreTracksPageRef.current = nextPage;
+      setHasMoreTracks(backendHasMore);
+
+      const snapshotKeys = new Set(tracks.map(t => normalizeTrackTitleKey(t.title)).filter(Boolean));
+      const newCountEstimate = incomingTracks.filter(t => {
+        const k = normalizeTrackTitleKey(t.title);
+        if (!k || snapshotKeys.has(k)) return false;
+        snapshotKeys.add(k);
+        return true;
+      }).length;
+
+      if (incomingTracks.length > 0) {
+        setTracks(prev => {
+          const existingKeys = new Set(prev.map(t => normalizeTrackTitleKey(t.title)).filter(Boolean));
+          const genuinelyNew = incomingTracks.filter(t => {
+            const k = normalizeTrackTitleKey(t.title);
+            if (!k || existingKeys.has(k)) return false;
+            existingKeys.add(k);
+            return true;
           });
-        }
+          if (genuinelyNew.length > 0) {
+            return [...prev, ...genuinelyNew];
+          }
+          return prev;
+        });
+      }
+
+      // Pause automatic scroll-triggered requests if a query yielded no new tracks,
+      // while keeping hasMoreTracks true so the user can manually advance through remaining queries.
+      if (newCountEstimate === 0 && backendHasMore) {
+        setPauseAutoLoadMore(true);
+      } else if (newCountEstimate > 0) {
+        setPauseAutoLoadMore(false);
       }
     } catch (e) {
+      if (requestEpoch !== playlistEpochRef.current) return;
       console.warn("Failed to load more tracks:", e);
+      moreTracksCooldownUntilRef.current = Date.now() + 4000;
+      setMoreTracksError("Network issue while loading more tracks. Tap Retry to try again.");
     } finally {
-      setAutoLoadingMore(false);
+      if (requestEpoch === playlistEpochRef.current) {
+        inFlightMoreTracksRef.current = false;
+        setAutoLoadingMore(false);
+      }
     }
   };
 
@@ -2940,6 +3018,10 @@ export default function Player({
               if (
                 scrollTop + clientHeight >= scrollHeight - 350 && 
                 !autoLoadingMore && 
+                hasMoreTracks &&
+                !pauseAutoLoadMore &&
+                !moreTracksError &&
+                Date.now() >= moreTracksCooldownUntilRef.current &&
                 !showLikedOnly && 
                 !filterQuery &&
                 !playlist?.isSpotify && 
@@ -2947,10 +3029,10 @@ export default function Player({
                 genre !== "Official Spotify Hits" &&
                 genre !== "Spotify Playlist"
               ) {
-                loadMoreSongs();
+                loadMoreSongs(false);
               }
             }}
-            className="space-y-0.5 max-h-[680px] overflow-y-auto scrollbar-thin pt-1"
+            className="space-y-0.5 max-h-[680px] overflow-y-auto scrollbar-thin pt-1 pb-36 md:pb-6 scroll-mb-36 md:scroll-mb-6"
           >
             {displayedList.map((track, idx) => {
               const titleLower = (track.title || "").toLowerCase();
@@ -2974,11 +3056,40 @@ export default function Player({
               );
             })}
 
-            {autoLoadingMore && (
-              <div className="py-4 text-center text-xs text-cyan-300 font-bold flex items-center justify-center gap-2">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Loading more tracks...</span>
-              </div>
+            {!showLikedOnly && !filterQuery && !playlist?.isSpotify && !playlist?.id?.startsWith('spotify_') && genre !== "Official Spotify Hits" && genre !== "Spotify Playlist" && (
+              <>
+                {autoLoadingMore ? (
+                  <div className="py-4 text-center text-xs text-cyan-300 font-bold flex items-center justify-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Loading more tracks...</span>
+                  </div>
+                ) : moreTracksError ? (
+                  <div className="py-4 text-center text-xs text-amber-300 flex flex-col items-center gap-2">
+                    <span>{moreTracksError}</span>
+                    <button
+                      type="button"
+                      onClick={() => loadMoreSongs(true)}
+                      className="min-h-[44px] px-5 py-2.5 inline-flex items-center justify-center rounded-full bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs text-cyan-200 font-semibold transition-colors cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : hasMoreTracks ? (
+                  <div className="py-3 text-center">
+                    <button
+                      type="button"
+                      onClick={() => loadMoreSongs(true)}
+                      className="min-h-[44px] px-5 py-2.5 inline-flex items-center justify-center rounded-full bg-white/5 hover:bg-cyan-500/20 border border-cyan-500/30 text-xs text-cyan-200 font-semibold transition-colors cursor-pointer"
+                    >
+                      Load more tracks
+                    </button>
+                  </div>
+                ) : tracks.length > 0 ? (
+                  <div className="py-3 text-center text-[11px] text-slate-400">
+                    Showing all {tracks.length} discovered tracks from available free catalogs.
+                  </div>
+                ) : null}
+              </>
             )}
           </div>
         )}

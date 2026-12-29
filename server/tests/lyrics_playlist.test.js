@@ -1101,3 +1101,279 @@ test('Option A: Spotify public import bounded TTL cache, 429 Retry-After, unavai
     (err) => err.code === 'SPOTIFY_RATE_LIMITED' && err.statusCode === 429 && err.retryAfter === 12
   );
 });
+
+test('Language discovery pagination: Unicode normalization, query-bank rotation, no offset, exhaustion & retry UI', async (t) => {
+  const { getMoreTracksPage, normalizeTitle, LANGUAGE_DISCOVERY_QUERIES } = require('../moodService');
+  const origAdapter = axios.defaults.adapter;
+  const resolvedOrigAdapter = typeof origAdapter === 'function' ? origAdapter : axios.getAdapter(origAdapter);
+
+  const requestedTerms = [];
+  let itunesShouldReturnEmpty = false;
+  let sawOffsetParam = false;
+
+  axios.defaults.adapter = async (config) => {
+    const url = String(config.url || '');
+    if (url.startsWith('https://itunes.apple.com/search')) {
+      const parsed = new URL(url);
+      if (parsed.searchParams.has('offset')) sawOffsetParam = true;
+      const term = parsed.searchParams.get('term') || '';
+      const country = parsed.searchParams.get('country') || 'IN';
+      if (country === 'IN') requestedTerms.push(term);
+
+      if (itunesShouldReturnEmpty) {
+        return { data: { resultCount: 0, results: [] }, status: 200, statusText: 'OK', headers: {}, config };
+      }
+
+      // Return distinct tracks per query-bank term, including native Indic scripts
+      return {
+        data: {
+          resultCount: 2,
+          results: [
+            {
+              trackId: Math.floor(Math.random() * 1e6),
+              trackName: `${term} Track One`,
+              artistName: 'Konkani Singer',
+              collectionName: `${term} Album`,
+              trackTimeMillis: 210000,
+              artworkUrl100: 'https://is1-ssl.mzstatic.com/image/test/100x100bb.jpg',
+              previewUrl: 'https://audio-ssl.mzstatic.com/test.m4a'
+            },
+            {
+              trackId: Math.floor(Math.random() * 1e6),
+              trackName: term === 'Konkani' ? 'ಮೊಗಾಚೊ ಪಾವ್ಸ್' : `${term} ದೀಪ`,
+              artistName: 'Coastal Artist',
+              collectionName: 'Coastal Mix',
+              trackTimeMillis: 195000,
+              artworkUrl100: 'https://is1-ssl.mzstatic.com/image/test2/100x100bb.jpg',
+              previewUrl: 'https://audio-ssl.mzstatic.com/test2.m4a'
+            }
+          ]
+        },
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      };
+    }
+    return resolvedOrigAdapter(config);
+  };
+
+  t.after(() => {
+    axios.defaults.adapter = origAdapter;
+  });
+
+  // 1. Unicode-aware normalization preserves Indic scripts & digits without collapsing to ""
+  assert.ok(normalizeTitle('ಮೊಗಾಚೊ ಪಾವ್ಸ್').length > 0);
+  assert.ok(normalizeTitle('बारिश का मौसम').length > 0);
+  assert.notEqual(normalizeTitle('ಮನೆ'), normalizeTitle('ಮನ'), 'Combining vowel marks must stay distinct');
+  assert.equal(normalizeTitle('Sanam Re (Official Video) [4K]'), 'sanamre');
+
+  // 2. Rotates through distinct query-bank terms & NEVER sends ignored iTunes offset param
+  const konkaniBank = LANGUAGE_DISCOVERY_QUERIES.konkani;
+  assert.ok(konkaniBank.length >= 6);
+
+  const p0 = await getMoreTracksPage('Konkani', [], 0);
+  assert.equal(p0.hasMore, true);
+  assert.equal(p0.nextPage, 1);
+  assert.equal(p0.sourceExhausted, false);
+  assert.equal(p0.queryUsed, konkaniBank[0]);
+  assert.ok(p0.tracks.some(tr => tr.title === 'ಮೊಗಾಚೊ ಪಾವ್ಸ್'), 'Native-script song must NOT be dropped');
+
+  // 3. Two consecutive empty/duplicate pages MUST NOT mark discovery exhausted while query-bank entries remain!
+  itunesShouldReturnEmpty = true;
+  const p1 = await getMoreTracksPage('Konkani', p0.tracks.map(x => x.title), p0.nextPage);
+  assert.equal(p1.tracks.length, 0);
+  assert.equal(p1.hasMore, true, 'Empty page 1 must NOT exhaust remaining query-bank entries');
+  assert.equal(p1.sourceExhausted, false);
+  assert.equal(p1.nextPage, 2);
+
+  const p2 = await getMoreTracksPage('Konkani', p0.tracks.map(x => x.title), p1.nextPage);
+  assert.equal(p2.tracks.length, 0);
+  assert.equal(p2.hasMore, true, 'Two consecutive empty pages must NOT exhaust remaining query-bank entries');
+  assert.equal(p2.sourceExhausted, false);
+  assert.equal(p2.nextPage, 3);
+
+  // Resume returning real songs on page 3 (proves query rotation recovers cleanly!)
+  itunesShouldReturnEmpty = false;
+  const p3 = await getMoreTracksPage('Konkani', p0.tracks.map(x => x.title), p2.nextPage);
+  assert.equal(p3.queryUsed, konkaniBank[3]);
+  assert.ok(p3.tracks.length >= 1);
+  assert.equal(p3.hasMore, true);
+
+  // 4. Final page marks hasMore: false & sourceExhausted: true; past-end makes ZERO outbound API calls
+  const lastIdx = konkaniBank.length - 1;
+  const pLast = await getMoreTracksPage('Konkani', [], lastIdx);
+  assert.equal(pLast.hasMore, false);
+  assert.equal(pLast.sourceExhausted, true);
+  assert.equal(pLast.nextPage, konkaniBank.length);
+
+  const callsBeforePastEnd = requestedTerms.length;
+  const pPast = await getMoreTracksPage('Konkani', [], konkaniBank.length);
+  assert.equal(requestedTerms.length, callsBeforePastEnd, 'Past-end page must make 0 outbound API calls');
+  assert.deepEqual(pPast.tracks, []);
+  assert.equal(pPast.hasMore, false);
+  assert.equal(pPast.sourceExhausted, true);
+
+  assert.equal(sawOffsetParam, false, 'Must NEVER rely on ignored iTunes offset parameter');
+  assert.equal(requestedTerms[0], konkaniBank[0]);
+  assert.equal(requestedTerms[1], konkaniBank[1]);
+  assert.equal(requestedTerms[2], konkaniBank[2]);
+  assert.equal(requestedTerms[3], konkaniBank[3]);
+
+  // 5. HTTP integration check on POST /api/more-tracks
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  const apiRes = await fetch(`http://127.0.0.1:${port}/api/more-tracks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mood: 'Konkani', existingTitles: ['ಮೊಗಾಚೊ ಪಾವ್ಸ್'], page: 1 })
+  });
+  assert.equal(apiRes.status, 200);
+  const apiBody = await apiRes.json();
+  assert.equal(apiBody.hasMore, true);
+  assert.equal(apiBody.nextPage, 2);
+  assert.equal(apiBody.sourceExhausted, false);
+  assert.equal(apiBody.totalQueries, konkaniBank.length);
+  assert.ok(Array.isArray(apiBody.tracks) && apiBody.tracks.length >= 1);
+
+  // 6. Frontend static verification for Unicode dedup, exhaustion, cooldown, Retry, manual Load more & mobile clearance
+  const playerSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/components/Player.jsx'), 'utf8');
+  assert.ok(playerSrc.includes('[\\p{L}\\p{M}\\p{N}]/gu'));
+  assert.ok(playerSrc.includes('hasMoreTracks'));
+  assert.ok(playerSrc.includes('moreTracksCooldownUntilRef'));
+  assert.ok(playerSrc.includes('pauseAutoLoadMore'));
+  assert.ok(playerSrc.includes('Load more tracks'));
+  assert.ok(playerSrc.includes('Retry'));
+  assert.ok(playerSrc.includes('discovered tracks from available free catalogs'));
+  assert.ok(playerSrc.includes('min-h-[44px]'), 'Mobile pagination buttons must keep >= 44px tap target height');
+  assert.ok(playerSrc.includes('pb-36 md:pb-6'), 'Scroll container must leave clearance above mobile mini-player and bottom nav');
+  assert.ok(playerSrc.includes('Date.now() + 4000'), 'Failed pagination requests must apply a 4-second cooldown');
+});
+
+test('Language discovery refinement: tuned query banks, English US/GB storefronts & retry/cooldown state machine', async (t) => {
+  const { getMoreTracksPage, LANGUAGE_DISCOVERY_QUERIES } = require('../moodService');
+
+  // 1. All 8 language query banks exist, contain unique entries, and omit noisy broad terms
+  const expectedLangs = ['konkani', 'kannada', 'hindi', 'telugu', 'malayalam', 'tamil', 'punjabi', 'english'];
+  for (const lang of expectedLangs) {
+    const bank = LANGUAGE_DISCOVERY_QUERIES[lang];
+    assert.ok(Array.isArray(bank) && bank.length >= 5, `${lang} bank must have >= 5 queries`);
+    assert.equal(new Set(bank.map(q => q.toLowerCase())).size, bank.length, `${lang} bank must not duplicate queries`);
+  }
+  assert.ok(!LANGUAGE_DISCOVERY_QUERIES.konkani.includes('Konkani classics'), 'Removed 0-IN-result Konkani classics query');
+  assert.ok(LANGUAGE_DISCOVERY_QUERIES.konkani.includes('Lorna Konkani'));
+  assert.ok(LANGUAGE_DISCOVERY_QUERIES.konkani.includes('Wilfy Rebimbus'));
+  assert.ok(LANGUAGE_DISCOVERY_QUERIES.konkani.includes('Konkani hymns'));
+  assert.ok(!LANGUAGE_DISCOVERY_QUERIES.kannada.includes('Kannada romantic'));
+  assert.ok(!LANGUAGE_DISCOVERY_QUERIES.hindi.includes('Hindi lofi'));
+  assert.ok(!LANGUAGE_DISCOVERY_QUERIES.telugu.includes('Tollywood mass'));
+  assert.ok(!LANGUAGE_DISCOVERY_QUERIES.telugu.includes('Telugu party'));
+  assert.ok(!LANGUAGE_DISCOVERY_QUERIES.punjabi.includes('Punjabi bhangra'));
+
+  // 2. English discovery queries US/GB storefronts instead of IN
+  const origAdapter = axios.defaults.adapter;
+  const resolvedOrigAdapter = typeof origAdapter === 'function' ? origAdapter : axios.getAdapter(origAdapter);
+  const countriesSeen = [];
+  axios.defaults.adapter = async (config) => {
+    const url = String(config.url || '');
+    if (url.startsWith('https://itunes.apple.com/search')) {
+      const parsed = new URL(url);
+      countriesSeen.push(parsed.searchParams.get('country'));
+      return { data: { resultCount: 0, results: [] }, status: 200, statusText: 'OK', headers: {}, config };
+    }
+    return resolvedOrigAdapter(config);
+  };
+  t.after(() => {
+    axios.defaults.adapter = origAdapter;
+  });
+
+  await getMoreTracksPage('English', [], 0);
+  assert.deepEqual(countriesSeen.sort(), ['GB', 'US'], 'English discovery must query US/GB storefronts');
+
+  // 3. Verify 4-second cooldown, manual retry, pause-on-empty, and epoch isolation rules mirroring Player.jsx
+  const playerSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/components/Player.jsx'), 'utf8');
+  assert.ok(playerSrc.includes('if (requestEpoch !== playlistEpochRef.current) return;'));
+  assert.ok(playerSrc.includes('res.status === 429'));
+  assert.ok(playerSrc.includes('Date.now() < moreTracksCooldownUntilRef.current'));
+  assert.ok(playerSrc.includes('if (!isManual && (pauseAutoLoadMore || moreTracksError || Date.now() < moreTracksCooldownUntilRef.current))'));
+
+  // Deterministic fake-clock state-machine simulation for retry/cooldown/epoch semantics
+  let now = 10000;
+  let calls = 0;
+  const state = {
+    epoch: 0,
+    page: 0,
+    hasMore: true,
+    pauseAuto: false,
+    error: '',
+    cooldownUntil: 0,
+    loading: false,
+    tracks: []
+  };
+
+  async function runLoadMore(isManual, responder) {
+    if (state.loading || !state.hasMore) return 'skipped';
+    if (!isManual && (state.pauseAuto || state.error || now < state.cooldownUntil)) return 'blocked';
+    const reqEpoch = state.epoch;
+    state.loading = true;
+    state.error = '';
+    calls++;
+    try {
+      const res = await responder(state.page);
+      if (reqEpoch !== state.epoch) return 'stale-dropped';
+      if (!res.ok) {
+        state.cooldownUntil = now + 4000;
+        state.error = res.status === 429 ? '429 rate limited' : 'request failed';
+        return 'error';
+      }
+      state.page = res.nextPage;
+      state.hasMore = res.hasMore;
+      const added = res.tracks.length;
+      state.tracks.push(...res.tracks);
+      state.pauseAuto = added === 0 && res.hasMore;
+      return 'ok';
+    } finally {
+      if (reqEpoch === state.epoch) state.loading = false;
+    }
+  }
+
+  // HTTP 429 sets error + 4000ms cooldown and preserves hasMore
+  assert.equal(await runLoadMore(false, async () => ({ ok: false, status: 429 })), 'error');
+  assert.equal(state.hasMore, true);
+  assert.equal(state.cooldownUntil, 14000);
+  assert.equal(calls, 1);
+
+  // Auto-load blocked during cooldown (at +1s) and still blocked after cooldown (>4s) while error is active
+  now = 11000;
+  assert.equal(await runLoadMore(false, async () => ({ ok: true, tracks: ['X'], nextPage: 1, hasMore: true })), 'blocked');
+  assert.equal(calls, 1);
+  now = 14500;
+  assert.equal(await runLoadMore(false, async () => ({ ok: true, tracks: ['X'], nextPage: 1, hasMore: true })), 'blocked');
+  assert.equal(calls, 1);
+
+  // Manual Retry succeeds, clears error, appends tracks, advances page
+  assert.equal(await runLoadMore(true, async () => ({ ok: true, tracks: ['New Song'], nextPage: 1, hasMore: true })), 'ok');
+  assert.equal(state.error, '');
+  assert.equal(state.page, 1);
+  assert.deepEqual(state.tracks, ['New Song']);
+  assert.equal(calls, 2);
+
+  // Empty page pauses auto-load without falsely marking exhausted
+  assert.equal(await runLoadMore(false, async () => ({ ok: true, tracks: [], nextPage: 2, hasMore: true })), 'ok');
+  assert.equal(state.pauseAuto, true);
+  assert.equal(state.hasMore, true);
+  assert.equal(await runLoadMore(false, async () => ({ ok: true, tracks: ['Y'], nextPage: 3, hasMore: true })), 'blocked');
+
+  // Switching playlist mid-flight drops stale response cleanly
+  let resolveStale;
+  const stalePromise = runLoadMore(true, () => new Promise((r) => { resolveStale = r; }));
+  state.epoch += 1;
+  state.loading = false;
+  state.tracks = ['Malayalam Song'];
+  resolveStale({ ok: true, tracks: ['STALE_PUNJABI'], nextPage: 3, hasMore: true });
+  assert.equal(await stalePromise, 'stale-dropped');
+  assert.deepEqual(state.tracks, ['Malayalam Song']);
+});

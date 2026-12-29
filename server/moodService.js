@@ -36,15 +36,87 @@ const POPULAR_PLAYLIST_FALLBACKS = {
   acoustic: "37i9dQZF1DX50QitC6Oqtn",
 };
 
-// Normalized title matcher to prevent duplicate songs
+// Unicode-aware normalized title matcher (preserves Indic letters, combining marks, and digits!)
 function normalizeTitle(str) {
-  return (str || '')
+  const base = (str || '')
+    .normalize('NFC')
     .toLowerCase()
     .replace(/\(.*?\)/g, '')
-    .replace(/\[.*?\]/g, '')
-    .replace(/[^a-z0-9]/g, '')
-    .trim();
+    .replace(/\[.*?\]/g, '');
+  return (base.match(/[\p{L}\p{M}\p{N}]/gu) || []).join('');
 }
+
+// Language-specific free iTunes query banks (Apple Search ignores offset, so pages rotate distinct queries)
+// Queries are tuned against live Apple Search results to avoid off-language/generic spam without aggressive filtering.
+const LANGUAGE_DISCOVERY_QUERIES = {
+  konkani: [
+    'Konkani',
+    'Goan Konkani',
+    'Mangalorean Konkani',
+    'Konkani baila',
+    'Konkani songs',
+    'Konkani love songs',
+    'Lorna Konkani',
+    'Wilfy Rebimbus',
+    'Konkani devotional',
+    'Konkani hymns'
+  ],
+  kannada: [
+    'Kannada hits',
+    'Sandalwood hits',
+    'Kannada melody',
+    'Kannada mass',
+    'Kannada love songs',
+    'Kannada movie songs',
+    'Kannada classics'
+  ],
+  hindi: [
+    'Bollywood hits',
+    'Hindi romantic',
+    'Bollywood romantic',
+    'Hindi party',
+    'Bollywood party',
+    'Bollywood retro',
+    'Arijit Singh'
+  ],
+  telugu: [
+    'Telugu hits',
+    'Telugu melody',
+    'Telugu love songs',
+    'Telugu movie songs',
+    'Telugu classics',
+    'Devi Sri Prasad Telugu'
+  ],
+  malayalam: [
+    'Malayalam hits',
+    'Malayalam love songs',
+    'Malayalam movie songs',
+    'Malayalam party',
+    'Vineeth Sreenivasan'
+  ],
+  tamil: [
+    'Tamil hits',
+    'Kollywood kuthu',
+    'Tamil love songs',
+    'Tamil movie songs',
+    'Ilaiyaraaja Tamil'
+  ],
+  punjabi: [
+    'Punjabi hits',
+    'Punjabi love songs',
+    'Diljit Dosanjh',
+    'Punjabi classics',
+    'Punjabi trap'
+  ],
+  english: [
+    'English pop songs',
+    'Classic rock songs',
+    'Modern R&B hits',
+    'Acoustic singer songwriter',
+    'Dance pop hits',
+    'Indie pop chill'
+  ]
+};
 
 function isDuplicate(title, existingSet) {
   const norm = normalizeTitle(title);
@@ -2329,7 +2401,7 @@ function deduplicateTracks(trackList) {
   return (trackList || []).filter(t => {
     if (!t || !t.title) return false;
     const key = normalizeTitle(t.title);
-    if (seen.has(key)) return false;
+    if (!key || seen.has(key)) return false;
     seen.add(key);
     return true;
   });
@@ -2512,31 +2584,105 @@ async function analyzeMoodAndRecommend(mood, options = {}) {
 }
 
 /**
- * Fetch more songs for continuous unlimited streaming from Universal Catalog
+ * Paginated language/mood discovery using distinct query banks (no ignored iTunes offset!).
+ * Never marks discovery exhausted while query-bank entries remain.
  */
-async function getMoreTracks(mood, existingTitles = []) {
-  const normalizedExisting = new Set((existingTitles || []).map(t => normalizeTitle(t)));
+async function getMoreTracksPage(mood, existingTitles = [], page = 0) {
+  const safePage = Math.max(0, Math.floor(Number(page) || 0));
+  const normalizedExisting = new Set(
+    (existingTitles || []).map(t => normalizeTitle(t)).filter(Boolean)
+  );
   const detectedLang = detectLanguage(mood);
+  const rawMood = String(mood || '').trim() || 'popular music';
 
-  let newTracks = [];
+  const queryBank = (detectedLang && LANGUAGE_DISCOVERY_QUERIES[detectedLang])
+    ? LANGUAGE_DISCOVERY_QUERIES[detectedLang]
+    : [
+        rawMood,
+        `${rawMood} hits`,
+        `${rawMood} chill`,
+        `${rawMood} mix`
+      ];
 
-  if (detectedLang && SONG_DATABASE[detectedLang]) {
-    const allInLang = SONG_DATABASE[detectedLang];
-    newTracks = allInLang.filter(s => !isDuplicate(s.title, normalizedExisting));
+  const totalQueries = queryBank.length;
+
+  // All query-bank entries already requested — avoid unnecessary outbound API calls
+  if (safePage >= totalQueries) {
+    return {
+      tracks: [],
+      hasMore: false,
+      nextPage: safePage,
+      sourceExhausted: true,
+      totalQueries,
+      queryUsed: null
+    };
   }
 
-  if (newTracks.length < 15) {
-    const universal = await searchUniversalMusicCatalog(mood, 40);
-    const unplayed = universal.filter(s => !isDuplicate(s.title, normalizedExisting));
-    newTracks = [...newTracks, ...unplayed];
+  const queryUsed = queryBank[safePage];
+  const candidatePool = [];
+
+  // Include any unplayed curated songs only on the first discovery page
+  if (safePage === 0 && detectedLang && SONG_DATABASE[detectedLang]) {
+    candidatePool.push(...SONG_DATABASE[detectedLang].filter(s => !isDuplicate(s.title, normalizedExisting)));
   }
 
-  return deduplicateTracks(enrichTracksFast(newTracks));
+  // Fetch up to Apple's official max limit=200 + limit=100 for this query-bank entry (no offset, no YouTube quota!)
+  // Use US/GB storefronts for English discovery so regional IN pop tracks don't crowd out English queries.
+  const primaryCountry = detectedLang === 'english' ? 'US' : 'IN';
+  const secondaryCountry = detectedLang === 'english' ? 'GB' : 'US';
+  const [itunesPrimaryRes, itunesSecondaryRes] = await Promise.allSettled([
+    searchLiveMusicCatalog(queryUsed, primaryCountry, 200),
+    searchLiveMusicCatalog(queryUsed, secondaryCountry, 100)
+  ]);
+
+  const itunesIn = itunesPrimaryRes.status === 'fulfilled' ? itunesPrimaryRes.value : [];
+  const itunesUs = itunesSecondaryRes.status === 'fulfilled' ? itunesSecondaryRes.value : [];
+
+  for (const track of [...itunesIn, ...itunesUs]) {
+    if (!track || !track.title) continue;
+    if (isDuplicate(track.title, normalizedExisting)) continue;
+    const cachedIds = getCachedVideoIdsSync(track.title, track.artist);
+    if (cachedIds.length > 0 && (!track.youtubeVideoId || !Array.isArray(track.candidateVideoIds) || track.candidateVideoIds.length === 0)) {
+      candidatePool.push({
+        ...track,
+        youtubeVideoId: cachedIds[0],
+        candidateVideoIds: cachedIds,
+        youtubeUrl: `https://www.youtube.com/watch?v=${cachedIds[0]}`
+      });
+    } else {
+      candidatePool.push(track);
+    }
+  }
+
+  const uniqueTracks = deduplicateTracks(enrichTracksFast(candidatePool, detectedLang || undefined));
+  const nextPage = safePage + 1;
+  // Exhaustion is strictly governed by remaining query-bank entries, NOT empty duplicate pages
+  const hasMore = nextPage < totalQueries;
+
+  return {
+    tracks: uniqueTracks.slice(0, 60),
+    hasMore,
+    nextPage,
+    sourceExhausted: !hasMore,
+    totalQueries,
+    queryUsed
+  };
+}
+
+/**
+ * Backwards-compatible wrapper returning tracks array only
+ */
+async function getMoreTracks(mood, existingTitles = [], page = 0) {
+  const result = await getMoreTracksPage(mood, existingTitles, page);
+  return result.tracks;
 }
 
 module.exports = {
   analyzeMoodAndRecommend,
   getMoreTracks,
+  getMoreTracksPage,
+  normalizeTitle,
+  LANGUAGE_DISCOVERY_QUERIES,
   fetchRealTrackAudio,
   getCandidateVideoIds,
   getCachedVideoIdsSync,
