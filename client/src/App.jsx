@@ -1692,21 +1692,11 @@ export default function App() {
                 recentlyPlayed={recentlyPlayed}
                 likedSongs={likedSongs}
                 userPlaylistsCount={userPlaylists.length}
-                curatedCollections={SPOTIFY_PLAYLISTS}
                 onMoodSubmit={handleMoodSubmit}
                 onLanguageSelect={handleLanguageSelect}
                 onOpenSearch={handleOpenSearchTab}
                 onPlayTrack={handlePlayExternalTrack}
                 onOpenLibrary={handleOpenLibraryTab}
-                onSelectCollection={(col) => {
-                  setSelectedSidebarId(col.id);
-                  if (col.spotifyId) {
-                    handleSelectSpotifyOfficialPlaylist(col.spotifyId, col.title);
-                  } else {
-                    setSelectedLang(col.query);
-                    handleMoodSubmit(col.query);
-                  }
-                }}
               />
             )}
 

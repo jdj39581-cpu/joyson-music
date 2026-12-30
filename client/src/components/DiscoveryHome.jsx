@@ -224,13 +224,11 @@ const DiscoveryHome = memo(function DiscoveryHome({
   recentlyPlayed,
   likedSongs,
   userPlaylistsCount,
-  curatedCollections,
   onMoodSubmit,
   onLanguageSelect,
   onOpenSearch,
   onPlayTrack,
-  onOpenLibrary,
-  onSelectCollection
+  onOpenLibrary
 }) {
   const greeting = getTimeGreeting();
   const firstName = user?.name ? user.name.trim().split(/\s+/)[0] : null;
@@ -551,32 +549,6 @@ const DiscoveryHome = memo(function DiscoveryHome({
             <span>Tap the heart icon on any song to save it to your personal favourites.</span>
           </div>
         )}
-      </section>
-
-      {/* CURATED REGIONAL & GLOBAL COLLECTIONS (honest, no fake numbers) */}
-      <section aria-label="Curated collections" className="space-y-3">
-        <div className="px-1">
-          <h2 className="text-lg sm:text-xl font-extrabold text-white tracking-tight">Curated Collections</h2>
-          <p className="text-xs text-slate-400">Hand-picked regional &amp; global starting points</p>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
-          {curatedCollections.map((col) => (
-            <button
-              key={col.id}
-              type="button"
-              onClick={() => onSelectCollection(col)}
-              className="group p-3 rounded-2xl bg-[#0d1528] hover:bg-[#14203b] border border-white/[0.07] hover:border-cyan-400/35 text-left transition-all cursor-pointer active:scale-[0.98]"
-            >
-              <div className={`w-10 h-10 rounded-xl bg-gradient-to-br ${col.color} flex items-center justify-center text-lg shadow-md mb-2.5 group-hover:scale-105 transition-transform`}>
-                {col.emoji}
-              </div>
-              <h3 className="text-xs sm:text-sm font-bold text-white truncate group-hover:text-cyan-300 transition-colors">
-                {col.title}
-              </h3>
-              <p className="text-[11px] text-slate-400 truncate mt-0.5">{col.desc}</p>
-            </button>
-          ))}
-        </div>
       </section>
     </div>
   );
