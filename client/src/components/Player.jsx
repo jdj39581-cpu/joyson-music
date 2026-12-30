@@ -449,7 +449,7 @@ const TrackRow = memo(function TrackRow({
   return (
     <div
       onClick={() => onPlay(track)}
-      className={`group grid grid-cols-12 gap-3 items-center px-4 py-2.5 rounded-xl transition-colors ${
+      className={`group flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2.5 rounded-xl transition-colors ${
         isUnavailable
           ? "opacity-50 cursor-not-allowed"
           : isThisSelected
@@ -458,7 +458,7 @@ const TrackRow = memo(function TrackRow({
       }`}
     >
       {/* # Column */}
-      <div className="col-span-1 flex items-center justify-center font-mono text-xs">
+      <div className="w-5 sm:w-7 flex items-center justify-center font-mono text-xs flex-shrink-0">
         {isRowPlaying ? (
           <span className="flex items-end gap-0.5 h-3">
             <span className="w-1 bg-cyan-400 h-full animate-bounce" />
@@ -474,7 +474,7 @@ const TrackRow = memo(function TrackRow({
       </div>
 
       {/* Title & Artist & Artwork Column */}
-      <div className="col-span-6 md:col-span-5 flex items-center gap-3 min-w-0">
+      <div className="flex-1 flex items-center gap-2.5 sm:gap-3 min-w-0">
         <img
           src={track.artworkUrl || (track.youtubeVideoId ? `https://i.ytimg.com/vi/${track.youtubeVideoId}/hqdefault.jpg` : `https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=100&auto=format&fit=crop&q=80`)}
           alt={track.title}
@@ -508,18 +508,18 @@ const TrackRow = memo(function TrackRow({
         </div>
       </div>
 
-      {/* Album / Vibe Column (Desktop only) */}
-      <div className="hidden md:block col-span-3 text-xs text-slate-400 truncate">
+      {/* Album / Vibe Column (Large screens) */}
+      <div className="hidden lg:block w-[24%] text-xs text-slate-400 truncate flex-shrink-0">
         {track.album || track.genre || vibeTitle}
       </div>
 
       {/* Duration Column */}
-      <div className="col-span-3 md:col-span-2 text-right font-mono text-xs text-slate-400">
+      <div className="w-10 sm:w-12 text-right font-mono text-[11px] sm:text-xs text-slate-400 flex-shrink-0 tabular-nums">
         {track.duration || "—"}
       </div>
 
       {/* Action Icons Column */}
-      <div className="col-span-2 md:col-span-1 flex items-center justify-end gap-1" onClick={e => e.stopPropagation()}>
+      <div className="w-[60px] sm:w-[92px] flex items-center justify-end gap-0.5 sm:gap-1 flex-shrink-0" onClick={e => e.stopPropagation()}>
         <button
           onClick={() => onAddToQueue(track)}
           className="hidden sm:inline-flex p-1.5 text-slate-400 hover:text-cyan-300 rounded transition-colors"
@@ -750,7 +750,10 @@ export default function Player({
   onSelectLanguage, 
   onAddTrackToPlaylist, 
   onCreatePlaylist,
-  activeTab = "home"
+  activeTab = "home",
+  onTrackPlayed = null,
+  onLikedChange = null,
+  playExternalTrack = null
 }) {
   const { 
     mood,
@@ -1405,6 +1408,9 @@ export default function Player({
       try {
         localStorage.setItem("aurabeat_liked_songs", JSON.stringify(updated));
       } catch (e) {}
+      if (typeof onLikedChange === "function") {
+        onLikedChange(updated);
+      }
       return updated;
     });
   };
@@ -1720,6 +1726,9 @@ export default function Player({
     setCurrentTrack(track);
     setCurrentTime(0);
     setIsPlaying(false);
+    if (typeof onTrackPlayed === "function") {
+      onTrackPlayed(track);
+    }
     setPlaybackStatusMessage("Finding full-length official YouTube video...");
     setDuration(null); // Never display a fabricated 3:30 duration before the actual playback source reports its length!
     setPlaybackDiagnostics({
@@ -2254,6 +2263,14 @@ export default function Player({
       }
     }
   };
+
+  const lastExternalNonceRef = useRef(0);
+  useEffect(() => {
+    if (playExternalTrack && playExternalTrack.track && playExternalTrack.nonce && playExternalTrack.nonce !== lastExternalNonceRef.current) {
+      lastExternalNonceRef.current = playExternalTrack.nonce;
+      playTrack(playExternalTrack.track);
+    }
+  }, [playExternalTrack]);
 
   const handleNextTrack = () => {
     if (isRepeat) {
@@ -2936,9 +2953,14 @@ export default function Player({
           {CATEGORIES.map((cat) => (
             <button
               key={cat.id}
-              onClick={() => setSelectedCategory(cat.id)}
+              type="button"
+              aria-pressed={!showLikedOnly && selectedCategory === cat.id}
+              onClick={() => {
+                setShowLikedOnly(false);
+                setSelectedCategory(cat.id);
+              }}
               className={`px-3 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-all border ${
-                selectedCategory === cat.id
+                !showLikedOnly && selectedCategory === cat.id
                   ? "bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 border-transparent shadow-[0_0_14px_rgba(34,211,238,0.3)]"
                   : "bg-[#161e2e] text-slate-300 border-white/5 hover:text-white hover:bg-[#1e2942]"
               }`}
@@ -2949,7 +2971,15 @@ export default function Player({
           {/* Favorites only filter (with fixed id for sidebar/library link) */}
           <button
             id="spotify-liked-filter-btn"
-            onClick={() => setShowLikedOnly(!showLikedOnly)}
+            type="button"
+            aria-pressed={showLikedOnly}
+            onClick={() => {
+              setShowLikedOnly((prev) => {
+                const next = !prev;
+                if (next) setSelectedCategory("all");
+                return next;
+              });
+            }}
             className={`px-3 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-all border ${
               showLikedOnly
                 ? "bg-cyan-400 text-slate-950 border-cyan-300 shadow"
@@ -2984,12 +3014,12 @@ export default function Player({
       {/* Authentic Song Table */}
       <div className="w-full">
         {/* Table Header */}
-        <div className="grid grid-cols-12 gap-3 px-4 py-2 text-xs font-bold uppercase tracking-wider text-slate-400 border-b border-white/10">
-          <div className="col-span-1 text-center">#</div>
-          <div className="col-span-6 md:col-span-5">Title</div>
-          <div className="hidden md:block col-span-3">Album / Vibe</div>
-          <div className="col-span-3 md:col-span-2 text-right">Duration</div>
-          <div className="col-span-2 md:col-span-1 text-right">Action</div>
+        <div className="flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-2 text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-400 border-b border-white/10">
+          <div className="w-5 sm:w-7 text-center flex-shrink-0">#</div>
+          <div className="flex-1 min-w-0">Title</div>
+          <div className="hidden lg:block w-[24%] flex-shrink-0">Album / Vibe</div>
+          <div className="w-10 sm:w-12 text-right flex-shrink-0">Time</div>
+          <div className="w-[60px] sm:w-[92px] text-right flex-shrink-0">Action</div>
         </div>
 
         {/* Table Rows */}
@@ -3318,7 +3348,7 @@ export default function Player({
         >
           <div className="absolute top-0 left-0 right-0 h-0.5 bg-white/10 rounded-t-xl overflow-hidden">
             <div 
-              className="h-full bg-gradient-to-r from-cyan-400 to-blue-500" 
+              className="h-full bg-gradient-to-r from-cyan-400 via-sky-400 to-violet-400 transition-[width] duration-150 ease-linear"
               style={{ width: `${duration && duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0}%` }} 
             />
           </div>

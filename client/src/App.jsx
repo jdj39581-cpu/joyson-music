@@ -1,9 +1,15 @@
 // src/App.jsx
-import React, { useState, useEffect, useRef, Suspense, lazy } from "react";
+import React, { useState, useEffect, useRef, useCallback, Suspense, lazy } from "react";
 import Player from "./components/Player.jsx";
 import BrandLogo from "./components/BrandLogo.jsx";
 import StartupSplash from "./components/StartupSplash.jsx";
+import DiscoveryHome, { PlaylistSkeleton } from "./components/DiscoveryHome.jsx";
 import { publicApiFetch } from "./utils/apiClient.js";
+import {
+  loadLikedSongsSafe,
+  loadRecentlyPlayed,
+  recordRecentlyPlayed
+} from "./utils/userLibrary.js";
 const AccountModal = lazy(() => import("./components/AccountModal.jsx"));
 import { 
   Home, 
@@ -38,26 +44,15 @@ import { QRCodeSVG } from "qrcode.react";
 const HISTORY_KEY = "aurabeat_mood_history";
 const PLAYLISTS_KEY = "aurabeat_user_playlists";
 
-const AI_MOOD_PRESETS = [
-  { label: "Deep Focus", emoji: "💻", text: "late night coding focus chill beats" },
-  { label: "Workout Beast", emoji: "🔥", text: "high energy gym workout hype" },
-  { label: "Cozy Lofi", emoji: "☕", text: "rainy afternoon coffee shop lofi beats" },
-  { label: "Party Dance", emoji: "💃", text: "high energy party dance hits" },
-  { label: "Night Drive", emoji: "🚗", text: "synthwave midnight drive songs" },
-  { label: "Zen Peace", emoji: "🧘", text: "calm acoustic meditation and relaxation" },
-  { label: "Feel Good", emoji: "☀️", text: "sunny happy vibes upbeat pop euphoria" },
-  { label: "Romantic Feel", emoji: "❤️", text: "heartwarming romantic melodious songs" },
-];
-
 const SPOTIFY_PLAYLISTS = [
-  { id: "kannada", title: "Kannada Superhits", desc: "Sandalwood Mass DJ Mix", emoji: "🟡", query: "Kannada", color: "from-amber-600 to-red-700", count: "30 tracks" },
-  { id: "hindi", title: "Bollywood Party Hits", desc: "Top Hindi Club Remixes", emoji: "🇮🇳", query: "Hindi", spotifyId: "37i9dQZF1DX0XUfTFmNBRM", color: "from-orange-600 to-rose-700", count: "50 tracks" },
-  { id: "konkani", title: "Konkani Coastal Baila", desc: "Goan & Mangalore Classics", emoji: "🌴", query: "Konkani", color: "from-emerald-600 to-teal-700", count: "20 tracks" },
-  { id: "telugu", title: "Telugu Blockbusters", desc: "Tollywood High-Bass Mass", emoji: "🕺", query: "Telugu", color: "from-purple-600 to-pink-700", count: "18 tracks" },
-  { id: "malayalam", title: "Malayalam Viral Beats", desc: "Mollywood Party Anthems", emoji: "🥥", query: "Malayalam", color: "from-teal-600 to-emerald-700", count: "14 tracks" },
-  { id: "tamil", title: "Tamil Mass Kuthu", desc: "Kollywood Dance Bangers", emoji: "✨", query: "Tamil", color: "from-orange-600 to-red-700", count: "15 tracks" },
-  { id: "punjabi", title: "Punjabi Trap Hits", desc: "Urban Punjabi Hip-Hop DJ", emoji: "👳", query: "Punjabi", color: "from-rose-600 to-amber-700", count: "15 tracks" },
-  { id: "english", title: "Global Top 50", desc: "Official Billboard Top 50", emoji: "🇺🇸", query: "English", spotifyId: "37i9dQZEVXbMDoHDwVN2tF", color: "from-blue-600 to-indigo-700", count: "50 tracks" }
+  { id: "kannada", title: "Kannada Superhits", desc: "Sandalwood Mass & Melody Mix", emoji: "🟡", query: "Kannada", color: "from-amber-600/90 to-orange-800/90" },
+  { id: "hindi", title: "Bollywood Party Hits", desc: "Hindi Hits & Club Mixes", emoji: "🇮🇳", query: "Hindi", spotifyId: "37i9dQZF1DX0XUfTFmNBRM", color: "from-cyan-600/90 to-blue-800/90" },
+  { id: "konkani", title: "Konkani Coastal Baila", desc: "Goan & Mangalorean Classics", emoji: "🌴", query: "Konkani", color: "from-emerald-600/90 to-teal-800/90" },
+  { id: "telugu", title: "Telugu Blockbusters", desc: "Tollywood Hits & Melodies", emoji: "🕺", query: "Telugu", color: "from-purple-600/90 to-indigo-800/90" },
+  { id: "malayalam", title: "Malayalam Viral Beats", desc: "Mollywood Party & Melody", emoji: "🥥", query: "Malayalam", color: "from-teal-600/90 to-cyan-800/90" },
+  { id: "tamil", title: "Tamil Mass Kuthu", desc: "Kollywood Dance & Classics", emoji: "✨", query: "Tamil", color: "from-sky-600/90 to-indigo-800/90" },
+  { id: "punjabi", title: "Punjabi Trap Hits", desc: "Urban Punjabi & Pop Mix", emoji: "👳", query: "Punjabi", color: "from-violet-600/90 to-purple-900/90" },
+  { id: "english", title: "Global Top Hits", desc: "International Pop & Classics", emoji: "🇺🇸", query: "English", spotifyId: "37i9dQZEVXbMDoHDwVN2tF", color: "from-blue-600/90 to-indigo-900/90" }
 ];
 
 const SPOTIFY_BROWSE_TILES = [
@@ -143,6 +138,36 @@ export default function App() {
   const [googleLinkPending, setGoogleLinkPending] = useState(null);
   const [autoShowLyrics, setAutoShowLyrics] = useState(true);
   const [moodInputText, setMoodInputText] = useState("");
+  const [recentlyPlayed, setRecentlyPlayed] = useState(() => loadRecentlyPlayed());
+  const [likedSongs, setLikedSongs] = useState(() => loadLikedSongsSafe());
+  const [playExternalTrack, setPlayExternalTrack] = useState(null);
+
+  const handleTrackPlayed = useCallback((track) => {
+    setRecentlyPlayed((prev) => recordRecentlyPlayed(track, prev));
+  }, []);
+
+  const handleLikedChange = useCallback((updated) => {
+    if (Array.isArray(updated)) {
+      setLikedSongs(updated);
+    }
+  }, []);
+
+  const handlePlayExternalTrack = useCallback((track) => {
+    if (!track) return;
+    setPlayExternalTrack({ track, nonce: Date.now() + Math.random() });
+  }, []);
+
+  const handleOpenSearchTab = useCallback(() => {
+    setActiveTab("search");
+    setTimeout(() => {
+      const searchInput = document.getElementById("spotify-search-input");
+      if (searchInput) searchInput.focus();
+    }, 40);
+  }, []);
+
+  const handleOpenLibraryTab = useCallback(() => {
+    setActiveTab("library");
+  }, []);
 
   // Public Spotify Playlist URL Importer State (No OAuth or Premium required)
   const [showSpotifyModal, setShowSpotifyModal] = useState(false);
@@ -877,41 +902,46 @@ export default function App() {
             </div>
 
             {/* Nav Links */}
-            <nav className="space-y-1 pt-1">
+            <nav className="space-y-1 pt-1" aria-label="Main navigation">
               <button
+                type="button"
                 onClick={() => {
                   setActiveTab("home");
                   handleMoodSubmit("Trending Top Hits");
                 }}
-                className={`w-full flex items-center gap-3.5 px-3 py-2.5 rounded-xl font-bold text-xs transition-all ${
-                  activeTab === "home" ? "text-white bg-[#282828]" : "text-[#b3b3b3] hover:text-white hover:bg-[#282828]/50"
+                className={`w-full flex items-center gap-3.5 px-3 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                  activeTab === "home"
+                    ? "text-white bg-cyan-500/15 border border-cyan-400/25 shadow-sm"
+                    : "text-slate-400 hover:text-white hover:bg-white/[0.06] border border-transparent"
                 }`}
               >
-                <Home className="w-4 h-4 text-[#1ed760]" />
+                <Home className={`w-4 h-4 ${activeTab === "home" ? "text-cyan-300" : "text-slate-400"}`} />
                 <span>Home</span>
               </button>
 
               <button
-                onClick={() => {
-                  setActiveTab("search");
-                  const searchInput = document.getElementById("spotify-search-input");
-                  if (searchInput) searchInput.focus();
-                }}
-                className={`w-full flex items-center gap-3.5 px-3 py-2.5 rounded-xl font-bold text-xs transition-all ${
-                  activeTab === "search" ? "text-white bg-[#282828]" : "text-[#b3b3b3] hover:text-white hover:bg-[#282828]/50"
+                type="button"
+                onClick={handleOpenSearchTab}
+                className={`w-full flex items-center gap-3.5 px-3 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                  activeTab === "search"
+                    ? "text-white bg-cyan-500/15 border border-cyan-400/25 shadow-sm"
+                    : "text-slate-400 hover:text-white hover:bg-white/[0.06] border border-transparent"
                 }`}
               >
-                <Search className="w-4 h-4 text-[#b3b3b3]" />
-                <span>Search Any Song</span>
+                <Search className={`w-4 h-4 ${activeTab === "search" ? "text-cyan-300" : "text-slate-400"}`} />
+                <span>Search Music</span>
               </button>
 
               <button
-                onClick={() => setActiveTab("library")}
-                className={`w-full flex items-center gap-3.5 px-3 py-2.5 rounded-xl font-bold text-xs transition-all ${
-                  activeTab === "library" ? "text-white bg-[#282828]" : "text-[#b3b3b3] hover:text-white hover:bg-[#282828]/50"
+                type="button"
+                onClick={handleOpenLibraryTab}
+                className={`w-full flex items-center gap-3.5 px-3 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                  activeTab === "library"
+                    ? "text-white bg-cyan-500/15 border border-cyan-400/25 shadow-sm"
+                    : "text-slate-400 hover:text-white hover:bg-white/[0.06] border border-transparent"
                 }`}
               >
-                <Library className="w-4 h-4 text-[#1ed760]" />
+                <Library className={`w-4 h-4 ${activeTab === "library" ? "text-cyan-300" : "text-slate-400"}`} />
                 <span>Your Library</span>
               </button>
             </nav>
@@ -1001,10 +1031,11 @@ export default function App() {
 
               {/* 8 Regional Curated Playlists */}
               {SPOTIFY_PLAYLISTS.map((pl) => {
-                const isSelected = selectedSidebarId === pl.id || (lastMood.toLowerCase().includes(pl.query.toLowerCase()));
+                const isSelected = selectedSidebarId === pl.id;
                 return (
-                  <div
+                  <button
                     key={pl.id}
+                    type="button"
                     onClick={() => {
                       setSelectedSidebarId(pl.id);
                       if (pl.spotifyId) {
@@ -1014,22 +1045,24 @@ export default function App() {
                         handleMoodSubmit(pl.query);
                       }
                     }}
-                    className={`flex items-center gap-3 p-2 rounded-xl cursor-pointer transition-all group ${
-                      isSelected ? "bg-[#282828] border-l-4 border-[#1ed760]" : "hover:bg-[#282828]/60"
+                    className={`w-full text-left flex items-center gap-3 p-2 rounded-xl cursor-pointer transition-all group ${
+                      isSelected
+                        ? "bg-cyan-500/15 border-l-4 border-cyan-400"
+                        : "hover:bg-white/[0.06] border-l-4 border-transparent"
                     }`}
                   >
                     <div className={`w-10 h-10 rounded-lg bg-gradient-to-br ${pl.color} flex items-center justify-center text-lg flex-shrink-0 shadow-md font-bold`}>
                       {pl.emoji}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className={`text-xs font-bold truncate ${isSelected ? "text-[#1ed760]" : "text-white group-hover:text-[#1ed760]"}`}>
+                      <div className={`text-xs font-bold truncate ${isSelected ? "text-cyan-300" : "text-white group-hover:text-cyan-200"}`}>
                         {pl.title}
                       </div>
-                      <div className="text-[11px] text-[#b3b3b3] truncate">
-                        {pl.desc} • {pl.count}
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {pl.desc}
                       </div>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -1165,16 +1198,17 @@ export default function App() {
 
             {/* Right: Language Quick Filter Chips + Phone Connect */}
             <div className="flex items-center gap-2 flex-shrink-0">
-              {/* Quick Language Chips */}
-              <div className="hidden xl:flex items-center gap-1">
+              {/* Quick Language Chips (shown on wide screens so search bar stays unobstructed at 1280px) */}
+              <div className="hidden 2xl:flex items-center gap-1">
                 {LANGUAGES.slice(0, 5).map((l, i) => (
                   <button
                     key={i}
+                    type="button"
                     onClick={() => handleLanguageSelect(l.label)}
-                    className={`px-2.5 py-1 rounded-full text-xs font-bold transition-all ${
+                    className={`px-2.5 py-1 rounded-full text-xs font-bold transition-all cursor-pointer ${
                       selectedLang === l.label
-                        ? "bg-[#1ed760] text-black shadow-md shadow-[#1ed760]/20"
-                        : "bg-[#242424] text-[#b3b3b3] hover:text-white hover:bg-[#2a2a2a]"
+                        ? "bg-cyan-400 text-slate-950 shadow-md shadow-cyan-500/25"
+                        : "bg-[#161e31] text-slate-300 hover:text-white hover:bg-[#1e2942] border border-white/5"
                     }`}
                   >
                     <span>{l.emoji} {l.label}</span>
@@ -1553,15 +1587,17 @@ export default function App() {
                   <h2 className="text-xl sm:text-2xl font-black text-white">Your Music Library</h2>
                   <div className="flex items-center gap-2 flex-wrap">
                     <button
+                      type="button"
                       onClick={() => setShowSpotifyModal(true)}
-                      className="px-4 py-2 bg-[#161e31] hover:bg-[#1e2942] border border-cyan-400/40 text-cyan-300 rounded-full font-bold text-xs flex items-center gap-1.5 shadow-md hover:scale-105 transition-all"
+                      className="min-h-[40px] px-4 py-2 bg-[#161e31] hover:bg-[#1e2942] border border-cyan-400/40 text-cyan-300 rounded-full font-bold text-xs flex items-center gap-1.5 shadow-md transition-all cursor-pointer"
                     >
                       <SpotifyIcon className="w-3.5 h-3.5 fill-[#1ed760]" />
                       <span>Import Public Playlist</span>
                     </button>
                     <button
+                      type="button"
                       onClick={() => setShowCreatePlaylistModal(true)}
-                      className="px-4 py-2 bg-gradient-to-r from-[#1ed760] to-cyan-400 text-slate-950 rounded-full font-bold text-xs flex items-center gap-1.5 shadow-md hover:scale-105 transition-all"
+                      className="min-h-[40px] px-4 py-2 bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 rounded-full font-extrabold text-xs flex items-center gap-1.5 shadow-md transition-all cursor-pointer"
                     >
                       <Plus className="w-4 h-4" />
                       <span>Create Playlist</span>
@@ -1569,9 +1605,38 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Clean Profile Card */}
+                <div className="p-4 rounded-2xl bg-gradient-to-r from-[#0f1830] to-[#11152c] border border-cyan-500/20 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {user?.avatarUrl ? (
+                      <img src={user.avatarUrl} alt={user.name || "User avatar"} className="w-11 h-11 rounded-full object-cover border border-cyan-400/40 flex-shrink-0" />
+                    ) : (
+                      <div className="w-11 h-11 rounded-full bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center flex-shrink-0">
+                        <User className="w-5 h-5 text-cyan-300" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-white truncate">
+                        {user ? user.name : "Listening as Guest"}
+                      </p>
+                      <p className="text-xs text-slate-400 truncate">
+                        {user ? (user.email || "Signed in with Google") : "Sign in to sync preferences with your JOYSON VIBES account."}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAccountModal(true)}
+                    className="min-h-[38px] px-4 py-1.5 rounded-full bg-white/[0.07] hover:bg-white/[0.13] border border-white/15 text-xs font-bold text-cyan-200 transition-colors cursor-pointer"
+                  >
+                    {user ? "Manage Account" : "Sign In"}
+                  </button>
+                </div>
+
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
                   {/* Liked Songs Big Card */}
-                  <div
+                  <button
+                    type="button"
                     onClick={() => {
                       setActiveTab("home");
                       setTimeout(() => {
@@ -1579,114 +1644,74 @@ export default function App() {
                         if (likedBtn) likedBtn.click();
                       }, 50);
                     }}
-                    className="col-span-2 p-5 rounded-2xl bg-gradient-to-br from-blue-600 to-cyan-500 text-white flex flex-col justify-end cursor-pointer hover:scale-[1.01] transition-transform shadow-xl min-h-[140px]"
+                    className="col-span-2 p-5 rounded-2xl bg-gradient-to-br from-cyan-600 via-blue-600 to-violet-700 text-white flex flex-col justify-end text-left cursor-pointer hover:brightness-105 transition-all shadow-xl min-h-[140px]"
                   >
                     <Heart className="w-8 h-8 fill-white mb-2" />
                     <h3 className="text-lg font-black">Liked Songs</h3>
-                    <p className="text-xs text-white/85">Auto-saved favorite songs</p>
-                  </div>
+                    <p className="text-xs text-white/85">
+                      {likedSongs.length === 1 ? "1 saved favourite" : `${likedSongs.length} saved favourites`}
+                    </p>
+                  </button>
 
                   {/* User Created Playlists */}
                   {userPlaylists.map((pl) => (
-                    <div
+                    <button
+                      type="button"
                       key={pl.id}
                       onClick={() => handleSelectCustomPlaylist(pl)}
-                      className="p-4 rounded-2xl bg-[#181818] hover:bg-[#282828] border border-[#282828] cursor-pointer transition-all flex flex-col justify-between group"
+                      className="p-4 rounded-2xl bg-[#0e1629] hover:bg-[#162340] border border-white/[0.07] hover:border-cyan-400/35 text-left cursor-pointer transition-all flex flex-col justify-between group"
                     >
-                      <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-emerald-600 to-teal-800 flex items-center justify-center text-xl mb-3 shadow-md">
+                      <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-cyan-600 to-blue-800 flex items-center justify-center text-xl mb-3 shadow-md">
                         {pl.emoji || "🎵"}
                       </div>
-                      <div>
-                        <h4 className="text-sm font-bold text-white truncate group-hover:text-[#1ed760]">
+                      <div className="min-w-0">
+                        <h4 className="text-sm font-bold text-white truncate group-hover:text-cyan-300">
                           {pl.title}
                         </h4>
-                        <p className="text-xs text-[#b3b3b3] truncate mt-0.5">
+                        <p className="text-xs text-slate-400 truncate mt-0.5">
                           {pl.tracks?.length || 0} songs
                         </p>
                       </div>
-                    </div>
+                    </button>
                   ))}
                 </div>
               </div>
             )}
 
-            {/* AI Mood Studio Bar on Home */}
+            {/* JOYSON VIBES Discovery Home Hub */}
             {activeTab === "home" && (
-              <div className="w-full max-w-full p-3.5 sm:p-4 rounded-2xl bg-gradient-to-r from-[#0e1629] via-[#101c33] to-[#0d172a] border border-cyan-500/20 shadow-lg space-y-2.5 overflow-hidden">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (moodInputText.trim() && !loading) {
-                      handleMoodSubmit(moodInputText.trim());
-                    }
-                  }}
-                  className="flex flex-col sm:flex-row sm:items-center gap-2"
-                >
-                  <div className="flex items-center gap-2 flex-1 min-w-0 w-full bg-[#080d1a] border border-cyan-500/25 focus-within:border-cyan-400 rounded-xl px-3 py-2">
-                    <Sparkles className="w-4 h-4 text-cyan-400 flex-shrink-0" />
-                    <input
-                      type="text"
-                      value={moodInputText}
-                      onChange={(e) => setMoodInputText(e.target.value)}
-                      placeholder="Describe your mood (e.g. lonely in the rain)..."
-                      className="w-full min-w-0 bg-transparent text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none"
-                    />
-                  </div>
-                  <div className="flex items-center gap-2 flex-shrink-0 justify-end">
-                    <button
-                      type="submit"
-                      disabled={loading || !moodInputText.trim()}
-                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 hover:brightness-110 disabled:opacity-50 text-slate-950 font-extrabold text-xs transition-all shadow-md"
-                    >
-                      Mix Vibe
-                    </button>
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => {
-                        const pick = AI_MOOD_PRESETS[Math.floor(Math.random() * AI_MOOD_PRESETS.length)];
-                        setMoodInputText(pick.text);
-                        handleMoodSubmit(pick.text);
-                      }}
-                      className="px-3 py-2 rounded-xl bg-[#162038] hover:bg-[#1e2c4a] border border-white/10 text-cyan-200 font-bold text-xs flex items-center gap-1.5 transition-all"
-                      title="Surprise AI Mood"
-                    >
-                      <Shuffle className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Surprise</span>
-                    </button>
-                  </div>
-                </form>
-
-                <div className="flex items-center gap-1.5 w-full max-w-full min-w-0 overflow-x-auto pb-0.5 scrollbar-none">
-                  {AI_MOOD_PRESETS.map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      disabled={loading}
-                      onClick={() => {
-                        setMoodInputText(preset.text);
-                        handleMoodSubmit(preset.text);
-                      }}
-                      className="px-2.5 py-1 rounded-full bg-[#131c31] hover:bg-cyan-500/20 border border-white/10 hover:border-cyan-400/40 text-[11px] font-semibold text-slate-200 whitespace-nowrap flex items-center gap-1 transition-all flex-shrink-0"
-                    >
-                      <span>{preset.emoji}</span>
-                      <span>{preset.label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <DiscoveryHome
+                user={user}
+                moodInputText={moodInputText}
+                setMoodInputText={setMoodInputText}
+                loading={loading}
+                lastMood={lastMood}
+                selectedLang={selectedLang}
+                languages={LANGUAGES}
+                history={history}
+                recentlyPlayed={recentlyPlayed}
+                likedSongs={likedSongs}
+                userPlaylistsCount={userPlaylists.length}
+                curatedCollections={SPOTIFY_PLAYLISTS}
+                onMoodSubmit={handleMoodSubmit}
+                onLanguageSelect={handleLanguageSelect}
+                onOpenSearch={handleOpenSearchTab}
+                onPlayTrack={handlePlayExternalTrack}
+                onOpenLibrary={handleOpenLibraryTab}
+                onSelectCollection={(col) => {
+                  setSelectedSidebarId(col.id);
+                  if (col.spotifyId) {
+                    handleSelectSpotifyOfficialPlaylist(col.spotifyId, col.title);
+                  } else {
+                    setSelectedLang(col.query);
+                    handleMoodSubmit(col.query);
+                  }
+                }}
+              />
             )}
 
-            {/* Loading State for Home */}
-            {loading && activeTab === "home" && (
-              <div className="w-full py-20 flex flex-col items-center justify-center space-y-4 bg-[#101729]/70 rounded-3xl border border-cyan-500/20">
-                <div className="w-12 h-12 rounded-full border-4 border-cyan-400/20 border-t-cyan-400 animate-spin" />
-                <div className="text-center space-y-1">
-                  <h3 className="text-base sm:text-lg font-bold text-white">Loading Your Music & Synced Lyrics…</h3>
-                  <p className="text-xs text-[#b3b3b3]">Curating tracks with verified timestamped LRC lyrics...</p>
-                </div>
-              </div>
-            )}
+            {/* Skeleton Loading State for Home */}
+            {loading && activeTab === "home" && <PlaylistSkeleton />}
 
             {/* Error Banner */}
             {error && !loading && (
@@ -1719,42 +1744,45 @@ export default function App() {
                 onAddTrackToPlaylist={handleAddTrackToPlaylist}
                 onCreatePlaylist={() => setShowCreatePlaylistModal(true)}
                 activeTab={activeTab}
+                onTrackPlayed={handleTrackPlayed}
+                onLikedChange={handleLikedChange}
+                playExternalTrack={playExternalTrack}
               />
             )}
           </div>
 
           {/* Mobile Bottom Navigation Bar (Hidden on Desktop) */}
-          <nav className="md:hidden h-16 bg-[#121212]/95 backdrop-blur-sm border-t border-[#282828] flex items-center justify-around z-30 flex-shrink-0 px-2">
+          <nav aria-label="Mobile navigation" className="md:hidden h-16 bg-[#070d1d]/95 backdrop-blur-sm border-t border-cyan-500/20 flex items-center justify-around z-30 flex-shrink-0 px-2">
             <button
+              type="button"
               onClick={() => setActiveTab("home")}
-              className={`flex flex-col items-center gap-1 ${activeTab === "home" ? "text-[#1ed760]" : "text-[#b3b3b3]"}`}
+              className={`min-h-[44px] min-w-[60px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "home" ? "text-cyan-300" : "text-slate-400"}`}
             >
               <Home className="w-5 h-5" />
               <span className="text-[10px] font-bold">Home</span>
             </button>
             <button
-              onClick={() => {
-                setActiveTab("search");
-                const searchInput = document.getElementById("spotify-search-input");
-                if (searchInput) searchInput.focus();
-              }}
-              className={`flex flex-col items-center gap-1 ${activeTab === "search" ? "text-[#1ed760]" : "text-[#b3b3b3]"}`}
+              type="button"
+              onClick={handleOpenSearchTab}
+              className={`min-h-[44px] min-w-[60px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "search" ? "text-cyan-300" : "text-slate-400"}`}
             >
               <Search className="w-5 h-5" />
               <span className="text-[10px] font-bold">Search</span>
             </button>
             <button
-              onClick={() => setActiveTab("library")}
-              className={`flex flex-col items-center gap-1 ${activeTab === "library" ? "text-[#1ed760]" : "text-[#b3b3b3]"}`}
+              type="button"
+              onClick={handleOpenLibraryTab}
+              className={`min-h-[44px] min-w-[60px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "library" ? "text-cyan-300" : "text-slate-400"}`}
             >
               <Library className="w-5 h-5" />
-              <span className="text-[10px] font-bold">Your Library</span>
+              <span className="text-[10px] font-bold">Library</span>
             </button>
             <button
+              type="button"
               onClick={() => setShowMobileModal(true)}
-              className="flex flex-col items-center gap-1 text-[#b3b3b3]"
+              className="min-h-[44px] min-w-[60px] flex flex-col items-center justify-center gap-1 text-slate-400 cursor-pointer"
             >
-              <QrCode className="w-5 h-5 text-[#1ed760]" />
+              <QrCode className="w-5 h-5 text-cyan-300" />
               <span className="text-[10px] font-bold">Phone App</span>
             </button>
           </nav>
