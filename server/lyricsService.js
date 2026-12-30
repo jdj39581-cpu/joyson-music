@@ -223,7 +223,9 @@ function parseTimeTagToSec(minsStr, secsStr, fracStr, globalOffsetSec = 0) {
   const mins = parseInt(minsStr, 10);
   const secs = parseInt(secsStr, 10);
   const frac = fracStr ? parseInt(fracStr, 10) / Math.pow(10, fracStr.length) : 0;
-  return Math.max(0, Number((mins * 60 + secs + frac + globalOffsetSec).toFixed(2)));
+  // Per official LRC spec: positive [offset:+ms] shifts lyrics EARLIER (subtract from timestamp);
+  // negative [offset:-ms] shifts lyrics LATER (add to timestamp).
+  return Math.max(0, Number((mins * 60 + secs + frac - globalOffsetSec).toFixed(2)));
 }
 
 /**
@@ -441,10 +443,10 @@ function scoreCandidate(candidate, queryTitle, queryArtist, targetDurationSec, t
   if (targetDurationSec && targetDurationSec > 20 && candidate.duration) {
     const diff = Math.abs(candidate.duration - targetDurationSec);
     if (diff > 35) return -999;
-    if (diff <= 3) score += 60;
-    else if (diff <= 7) score += 40;
-    else if (diff <= 15) score += 15;
-    else score -= 15;
+    if (diff <= 3) score += 75;
+    else if (diff <= 6) score += 45;
+    else if (diff <= 12) score += 10;
+    else score -= 25;
   }
 
   // 7. Lyrics Availability Tie-Breaker (capped so it can NEVER override artist/script/version/duration)
@@ -665,21 +667,28 @@ const SCRIPT_TO_LANGUAGE_OPTION = {
   if (best.syncedLyrics) {
     const parsed = parseLrc(best.syncedLyrics);
     if (parsed.filter(l => !l.isInstrumental).length >= 4) {
-      // Deduplicate variants by actual detected Unicode script + 5s duration bucket (never collapse Kannada/Tamil/Hindi!)
+      // Deduplicate variants by Unicode script + 5s duration bucket + first sung timestamp bucket
+      // so alternate intro-offset cuts within 5s of each other remain selectable!
+      const firstSungBucket = (linesArr) => {
+        const first = (linesArr || []).find(l => !l.isInstrumental);
+        return first ? Math.round(first.time / 3) : -1;
+      };
       const variants = [];
-      const seenVariantSigs = new Set([`${bestScript}:${Math.round((best.duration || 0) / 5)}`]);
+      const seenVariantSigs = new Set([`${bestScript}:${Math.round((best.duration || 0) / 5)}:${firstSungBucket(parsed)}`]);
       for (let i = 1; i < ranked.length && variants.length < 3; i++) {
         const alt = ranked[i].c;
         const altScript = ranked[i].script;
         if (!alt.syncedLyrics) continue;
         const altParsed = parseLrc(alt.syncedLyrics);
         if (altParsed.filter(l => !l.isInstrumental).length < 6) continue;
-        const sig = `${altScript}:${Math.round((alt.duration || 0) / 5)}`;
+        const sig = `${altScript}:${Math.round((alt.duration || 0) / 5)}:${firstSungBucket(altParsed)}`;
         if (!seenVariantSigs.has(sig)) {
           seenVariantSigs.add(sig);
+          const firstAlt = altParsed.find(l => !l.isInstrumental);
+          const introTag = firstAlt ? ` • ${Math.round(firstAlt.time)}s intro` : '';
           const scriptLabel = altScript === 'latin' ? 'Romanized / Latin' : (altScript.charAt(0).toUpperCase() + altScript.slice(1));
           variants.push({
-            label: `${scriptLabel}${alt.duration ? ` (${Math.floor(alt.duration / 60)}:${String(Math.round(alt.duration % 60)).padStart(2, '0')})` : ''}`,
+            label: `${scriptLabel}${alt.duration ? ` (${Math.floor(alt.duration / 60)}:${String(Math.round(alt.duration % 60)).padStart(2, '0')})` : ''}${introTag}`,
             trackName: alt.trackName,
             artistName: alt.artistName,
             duration: alt.duration,

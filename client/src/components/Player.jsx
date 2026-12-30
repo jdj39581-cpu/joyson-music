@@ -843,6 +843,8 @@ export default function Player({
   const [activeVariantIndex, setActiveVariantIndex] = useState(-1);
   const [lyricsSyncOffset, setLyricsSyncOffset] = useState(0);
   const [seekRevision, setSeekRevision] = useState(0);
+  const pendingSeekRef = useRef(null); // { target, expiresAt } prevents stale pre-seek getCurrentTime() snap-back
+  const lastLyricsTrackIdentityRef = useRef("");
 
   // AI DJ
   const [isAiDjActive, setIsAiDjActive] = useState(false);
@@ -1190,16 +1192,31 @@ export default function Player({
       if (activeEngineRef.current === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.getPlayerState === 'function') {
         try {
           const state = ytPlayerRef.current.getPlayerState();
-          if (state === 1) { // PLAYING
+          // Poll on PLAYING (1), and also sync native YouTube scrubber changes when PAUSED (2) or BUFFERING (3)
+          if (state === 1 || state === 2 || state === 3) {
             const time = ytPlayerRef.current.getCurrentTime();
-            if (typeof time === 'number' && !isNaN(time) && Math.abs(time - lastReportedTimeRef.current) >= 0.04) {
-              lastReportedTimeRef.current = time;
-              setCurrentTime(time);
+            if (typeof time === 'number' && !isNaN(time)) {
+              const pending = pendingSeekRef.current;
+              if (pending) {
+                if (Math.abs(time - pending.target) < 1.0 || Date.now() >= pending.expiresAt) {
+                  pendingSeekRef.current = null;
+                } else {
+                  // Ignore stale pre-seek timestamp reported while YouTube buffers the seek target
+                  return;
+                }
+              }
+              const minDelta = state === 1 ? 0.04 : 0.25;
+              if (Math.abs(time - lastReportedTimeRef.current) >= minDelta) {
+                lastReportedTimeRef.current = time;
+                setCurrentTime(time);
+              }
             }
-            const fullDur = ytPlayerRef.current.getDuration();
-            if (fullDur && fullDur > 10 && Math.abs(fullDur - lastReportedDurationRef.current) >= 0.25) {
-              lastReportedDurationRef.current = fullDur;
-              setDuration(fullDur);
+            if (state === 1) {
+              const fullDur = ytPlayerRef.current.getDuration();
+              if (fullDur && fullDur > 10 && Math.abs(fullDur - lastReportedDurationRef.current) >= 0.25) {
+                lastReportedDurationRef.current = fullDur;
+                setDuration(fullDur);
+              }
             }
           }
         } catch (e) {}
@@ -1518,9 +1535,15 @@ export default function Player({
     }, 12000);
     activeLyricsTimeoutRef.current = timeoutId;
 
+    const trackIdentity = `${activeTrack.title}::${activeTrack.artist || ""}::${effectiveLyricsLanguage}`;
+    const isSameTrackDurationRefinement = lastLyricsTrackIdentityRef.current === trackIdentity;
+    lastLyricsTrackIdentityRef.current = trackIdentity;
+
     setActiveVariantIndex(-1);
-    setLyricsSyncOffset(0);
-    setLyricsState(prev => ({ ...prev, loading: true, found: false, synced: false, lyrics: [], plainLines: [], variants: [], message: null }));
+    if (!isSameTrackDurationRefinement) {
+      setLyricsSyncOffset(0);
+      setLyricsState(prev => ({ ...prev, loading: true, found: false, synced: false, lyrics: [], plainLines: [], variants: [], message: null }));
+    }
 
     const params = new URLSearchParams({
       title: activeTrack.title,
@@ -1611,7 +1634,7 @@ export default function Player({
       artist: activeTrack.artist || "",
       album: activeTrack.album || "",
       duration: diag.query?.duration ?? (duration && duration > 10 ? Math.round(duration) : null),
-      language: activeTrack.language || "",
+      language: effectiveLyricsLanguage || activeTrack.language || "",
       lyricsProvider: diag.provider || lyricsState?.source || "LRCLIB",
       searchQueries: diag.searchQueries || [],
       selectedResult: diag.selectedResult || null,
@@ -1651,6 +1674,7 @@ export default function Player({
     const rawTime = Number(time);
     if (!Number.isFinite(rawTime)) return;
     const clamped = duration && duration > 0 ? Math.max(0, Math.min(duration, rawTime)) : Math.max(0, rawTime);
+    pendingSeekRef.current = { target: clamped, expiresAt: Date.now() + 700 };
     lastReportedTimeRef.current = clamped;
     setCurrentTime(clamped);
     setSeekRevision(prev => prev + 1);
@@ -1723,6 +1747,8 @@ export default function Player({
       return;
     }
 
+    pendingSeekRef.current = null;
+    lastReportedTimeRef.current = -1;
     setCurrentTrack(track);
     setCurrentTime(0);
     setIsPlaying(false);

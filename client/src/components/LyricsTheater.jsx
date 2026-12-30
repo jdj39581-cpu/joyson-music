@@ -71,6 +71,7 @@ export default function LyricsTheater({
   const [showReportMenu, setShowReportMenu] = useState(false);
   const [reportSubmitted, setReportSubmitted] = useState(false);
   const manualScrollTimerRef = useRef(null);
+  const lastCenteredSeekRef = useRef(seekRevision);
 
   useEffect(() => {
     setShowReportMenu(false);
@@ -93,7 +94,7 @@ export default function LyricsTheater({
     ? Math.abs(mediaDurationSec - lyricsDurationSec)
     : 0;
   const showDurationMismatchNotice = Boolean(
-    playbackSource === "youtube" && durationDiffSec > 8
+    playbackSource === "youtube" && durationDiffSec > 6
   );
   const openingPreviewLines = isSynced
     ? lines.filter(l => !l.isInstrumental).slice(0, 4).map(l => l.text)
@@ -125,15 +126,20 @@ export default function LyricsTheater({
   };
 
   useEffect(() => {
-    if (userScrollingPaused) return;
+    const isSeekJump = seekRevision !== lastCenteredSeekRef.current;
+    if (isSeekJump) {
+      lastCenteredSeekRef.current = seekRevision;
+    }
+    if (userScrollingPaused && !isSeekJump) return;
     if (activeLyricIndex === -1) return;
 
+    const behavior = isSeekJump ? "auto" : "smooth";
     if (isFullscreen && fullscreenContainerRef.current && fullscreenActiveLineRef.current) {
-      centerActiveLine(fullscreenContainerRef.current, fullscreenActiveLineRef.current, "smooth");
+      centerActiveLine(fullscreenContainerRef.current, fullscreenActiveLineRef.current, behavior);
     } else if (isExpanded && containerRef.current && activeLineRef.current) {
-      centerActiveLine(containerRef.current, activeLineRef.current, "smooth");
+      centerActiveLine(containerRef.current, activeLineRef.current, behavior);
     }
-  }, [activeLyricIndex, isExpanded, isFullscreen, isPlaying, syncOffset, userScrollingPaused, track?.title]);
+  }, [activeLyricIndex, isExpanded, isFullscreen, isPlaying, syncOffset, userScrollingPaused, track?.title, seekRevision]);
 
   // Immediately re-enable auto-center when user seeks via scrubber bar or changes track
   useEffect(() => {
@@ -180,7 +186,7 @@ export default function LyricsTheater({
           ref={scrollRef}
           onWheel={handleManualWheelOrTouch}
           onTouchMove={handleManualWheelOrTouch}
-          className={`relative h-full overflow-y-auto scrollbar-thin scroll-smooth ${
+          className={`relative h-full overflow-y-auto scrollbar-thin ${
             largeMode ? "px-6 sm:px-14 md:px-20 py-28 space-y-6" : "px-4 sm:px-8 py-16 space-y-3"
           }`}
         >
@@ -431,28 +437,32 @@ export default function LyricsTheater({
               </button>
             )}
 
-            {/* Fine Timing Offset Adjustment (-0.5s / +0.5s) */}
+            {/* Fine Timing Offset Adjustment (-0.5s / +0.5s) — available on mobile & desktop */}
             {isSynced && isExpanded && onSyncOffsetChange && (
-              <div className="hidden sm:flex items-center gap-1 bg-black/40 border border-white/10 rounded-lg px-1.5 py-0.5 text-[10px] font-mono text-slate-300">
+              <div className="flex items-center gap-0.5 sm:gap-1 bg-black/40 border border-white/10 rounded-lg px-1.5 py-0.5 text-[10px] font-mono text-slate-300">
                 <button
                   type="button"
+                  aria-label="Delay lyrics by 0.5 seconds"
                   onClick={() => onSyncOffsetChange(Number((syncOffset - 0.5).toFixed(1)))}
-                  className="px-1.5 py-0.5 hover:text-cyan-300 font-bold"
+                  className="px-1.5 py-1 hover:text-cyan-300 font-bold cursor-pointer"
                   title="Delay/rewind lyrics sync by 0.5s"
                 >
                   -0.5s
                 </button>
-                <span
+                <button
+                  type="button"
+                  aria-label="Reset lyrics sync offset"
                   onClick={() => onSyncOffsetChange(0)}
-                  className="px-1 text-cyan-300 cursor-pointer"
+                  className="px-1 py-1 text-cyan-300 cursor-pointer"
                   title="Click to reset offset"
                 >
                   {syncOffset === 0 ? "0.0s" : `${syncOffset > 0 ? "+" : ""}${syncOffset}s`}
-                </span>
+                </button>
                 <button
                   type="button"
+                  aria-label="Advance lyrics by 0.5 seconds"
                   onClick={() => onSyncOffsetChange(Number((syncOffset + 0.5).toFixed(1)))}
-                  className="px-1.5 py-0.5 hover:text-cyan-300 font-bold"
+                  className="px-1.5 py-1 hover:text-cyan-300 font-bold cursor-pointer"
                   title="Advance lyrics sync by 0.5s"
                 >
                   +0.5s
@@ -623,11 +633,11 @@ export default function LyricsTheater({
           <div className="absolute bottom-1/4 right-1/4 w-[420px] h-[420px] md:w-[560px] md:h-[560px] aura-glow-orb-blue rounded-full pointer-events-none" />
 
           {/* Top Bar */}
-          <div className="relative z-10 flex items-center justify-between px-5 sm:px-10 pt-5 pb-3 border-b border-white/10">
-            <div className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/35 text-cyan-200 text-xs font-bold shadow-[0_0_16px_rgba(34,211,238,0.25)]">
-                <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
-                <span>
+          <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 px-4 sm:px-10 pt-4 sm:pt-5 pb-3 border-b border-white/10">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/35 text-cyan-200 text-[11px] sm:text-xs font-bold shadow-[0_0_16px_rgba(34,211,238,0.25)] whitespace-nowrap max-w-full truncate">
+                <Sparkles className="w-3.5 h-3.5 text-cyan-300 flex-shrink-0" />
+                <span className="truncate">
                   {isSynced
                     ? `${timingModeLabel} • ${
                         playbackSource === "youtube"
@@ -648,19 +658,38 @@ export default function LyricsTheater({
                     const nextIdx = (activeVariantIndex + 1) >= lyricsState.variants.length ? -1 : activeVariantIndex + 1;
                     if (onSelectVariant) onSelectVariant(nextIdx);
                   }}
-                  className="px-3 py-1 rounded-full bg-white/10 hover:bg-cyan-500/25 text-xs font-bold text-cyan-200 border border-white/15 flex items-center gap-1.5 transition-all"
+                  className="px-2.5 sm:px-3 py-1 rounded-full bg-white/10 hover:bg-cyan-500/25 text-[11px] sm:text-xs font-bold text-cyan-200 border border-white/15 flex items-center gap-1.5 transition-all whitespace-nowrap"
                 >
-                  <Languages className="w-3.5 h-3.5" />
+                  <Languages className="w-3.5 h-3.5 flex-shrink-0" />
                   <span>{activeVariantIndex === -1 ? "Switch Script" : "Default Script"}</span>
                 </button>
               )}
               {isSynced && onSyncOffsetChange && (
-                <div className="hidden md:flex items-center gap-1.5 bg-white/5 border border-white/10 rounded-full px-2.5 py-1 text-xs font-mono text-slate-300">
-                  <button onClick={() => onSyncOffsetChange(Number((syncOffset - 0.5).toFixed(1)))} className="hover:text-cyan-300 font-bold">-0.5s</button>
-                  <span onClick={() => onSyncOffsetChange(0)} className="text-cyan-300 cursor-pointer px-1">
+                <div className="flex items-center gap-1 bg-white/5 border border-white/10 rounded-full px-2 py-1 text-[11px] sm:text-xs font-mono text-slate-300 whitespace-nowrap flex-shrink-0">
+                  <button
+                    type="button"
+                    aria-label="Delay lyrics by 0.5 seconds"
+                    onClick={() => onSyncOffsetChange(Number((syncOffset - 0.5).toFixed(1)))}
+                    className="px-1.5 py-0.5 hover:text-cyan-300 font-bold cursor-pointer"
+                  >
+                    -0.5s
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Reset lyrics sync offset"
+                    onClick={() => onSyncOffsetChange(0)}
+                    className="text-cyan-300 cursor-pointer px-1"
+                  >
                     {syncOffset === 0 ? "Sync 0.0s" : `${syncOffset > 0 ? "+" : ""}${syncOffset}s`}
-                  </span>
-                  <button onClick={() => onSyncOffsetChange(Number((syncOffset + 0.5).toFixed(1)))} className="hover:text-cyan-300 font-bold">+0.5s</button>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Advance lyrics by 0.5 seconds"
+                    onClick={() => onSyncOffsetChange(Number((syncOffset + 0.5).toFixed(1)))}
+                    className="px-1.5 py-0.5 hover:text-cyan-300 font-bold cursor-pointer"
+                  >
+                    +0.5s
+                  </button>
                 </div>
               )}
             </div>
@@ -668,10 +697,11 @@ export default function LyricsTheater({
             <button
               type="button"
               onClick={onToggleFullscreen}
-              className="px-4 py-2 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/15 flex items-center gap-2 text-xs font-bold transition-all"
+              className="px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/15 flex items-center gap-1.5 sm:gap-2 text-xs font-bold transition-all whitespace-nowrap flex-shrink-0"
             >
-              <Minimize2 className="w-4 h-4 text-cyan-300" />
-              <span>Exit Fullscreen (Esc)</span>
+              <Minimize2 className="w-4 h-4 text-cyan-300 flex-shrink-0" />
+              <span className="hidden sm:inline">Exit Fullscreen (Esc)</span>
+              <span className="sm:hidden">Exit</span>
             </button>
           </div>
 

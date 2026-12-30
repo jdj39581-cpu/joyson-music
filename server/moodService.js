@@ -1814,9 +1814,47 @@ function setBoundedMap(map, key, val) {
 }
 
 /**
- * Verify resolved YouTube videos are embeddable and playable via official videos.list (1 quota unit per batch)
+ * Score an embeddable YouTube video candidate for studio-audio lyrics synchronization quality.
+ * Prefers Official Audio / Topic / Lyric videos (matching studio LRC cuts) over music videos with acting intros.
+ * Costs ZERO extra YouTube quota units when using the existing videos.list batch response.
  */
-async function verifyEmbeddableYouTubeVideos(videoIds, apiKey) {
+function scoreYouTubeAudioMatch(item, targetDurationSec = null) {
+  const title = String(item?.snippet?.title || '');
+  const channel = String(item?.snippet?.channelTitle || '');
+  const durationSec = parseIsoDurationToSeconds(item?.contentDetails?.duration);
+  let score = 0;
+
+  if (/\s-\s*topic$/i.test(channel.trim())) score += 45;
+  if (/\bofficial\s+audio\b|\baudio\s+only\b|\bfull\s+audio\b/i.test(title)) score += 40;
+  else if (/\blyrical?\s*(video|song)?\b/i.test(title)) score += 28;
+  else if (/\baudio\b/i.test(title)) score += 16;
+
+  if (/\bofficial\s+(music\s+)?video\b|\bmusic\s+video\b|\bfull\s+video\s+song\b/i.test(title)) score -= 22;
+  if (/\bteaser\b|\btrailer\b|\bbehind\s+the\s+scenes\b|\bmaking\b|\breaction\b|\binterview\b|\bshorts?\b/i.test(title)) score -= 50;
+
+  if (targetDurationSec && targetDurationSec > 20 && durationSec !== null) {
+    const diff = Math.abs(durationSec - targetDurationSec);
+    if (diff <= 4) score += 45;
+    else if (diff <= 10) score += 25;
+    else if (diff <= 20) score += 5;
+    else score -= 35;
+  }
+
+  return score;
+}
+
+function rankYouTubeCandidatesForSync(items, targetDurationSec = null) {
+  return [...(items || [])]
+    .map((it, idx) => ({ it, idx, score: scoreYouTubeAudioMatch(it, targetDurationSec) }))
+    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
+    .map(entry => entry.it);
+}
+
+/**
+ * Verify resolved YouTube videos are embeddable and playable via official videos.list (1 quota unit per batch).
+ * Adding snippet to part costs ZERO extra quota units and lets us rank studio-audio/lyric cuts above acting intros.
+ */
+async function verifyEmbeddableYouTubeVideos(videoIds, apiKey, targetDurationSec = null) {
   const cleanIds = [...new Set((videoIds || []).filter(id => YT_ID_REGEX.test(String(id || '')) && !isVideoRejected(id)))].slice(0, 10);
   if (cleanIds.length === 0 || !apiKey || isYouTubeCircuitOpen()) {
     return { verifiedIds: cleanIds, rejectedCount: 0, skippedVerification: true };
@@ -1824,24 +1862,23 @@ async function verifyEmbeddableYouTubeVideos(videoIds, apiKey) {
   try {
     const res = await axios.get('https://www.googleapis.com/youtube/v3/videos', {
       params: {
-        part: 'status,contentDetails',
+        part: 'status,contentDetails,snippet',
         id: cleanIds.join(','),
         key: apiKey
       },
       timeout: 3500
     });
     const items = Array.isArray(res.data?.items) ? res.data.items : [];
-    const verifiedIds = items
-      .filter(it => {
-        const status = it?.status || {};
-        if (status.embeddable === false) return false;
-        if (status.uploadStatus && status.uploadStatus !== 'processed') return false;
-        if (status.privacyStatus && status.privacyStatus === 'private') return false;
-        const dur = parseIsoDurationToSeconds(it?.contentDetails?.duration);
-        if (dur !== null && dur < 30) return false;
-        return true;
-      })
-      .map(it => it.id);
+    const eligible = items.filter(it => {
+      const status = it?.status || {};
+      if (status.embeddable === false) return false;
+      if (status.uploadStatus && status.uploadStatus !== 'processed') return false;
+      if (status.privacyStatus && status.privacyStatus === 'private') return false;
+      const dur = parseIsoDurationToSeconds(it?.contentDetails?.duration);
+      if (dur !== null && dur < 30) return false;
+      return true;
+    });
+    const verifiedIds = rankYouTubeCandidatesForSync(eligible, targetDurationSec).map(it => it.id);
     return {
       verifiedIds,
       rejectedCount: Math.max(0, cleanIds.length - verifiedIds.length),
@@ -2198,7 +2235,7 @@ async function getCandidateVideoIds(title, artist = '') {
 
   const lookupPromise = (async () => {
     const primaryArtist = cleanArtist.split(',')[0].split('&')[0].trim();
-    const q = `${cleanTitle} ${primaryArtist} official`.trim();
+    const q = `${cleanTitle} ${primaryArtist} official audio`.trim();
     const apiResult = await callYouTubeDataApiSearch(q, 5);
 
     if (!apiResult.available) {
@@ -2693,6 +2730,8 @@ module.exports = {
   resetYouTubeQuotaCircuit,
   clearVideoCache,
   reloadVideoCacheFromDisk,
+  scoreYouTubeAudioMatch,
+  rankYouTubeCandidatesForSync,
   fetchTrackLyrics,
   searchLiveMusicCatalog,
   searchYouTubeMusicCatalog,
