@@ -1,6 +1,8 @@
 // src/App.jsx
 import React, { useState, useEffect, useRef, Suspense, lazy } from "react";
 import Player from "./components/Player.jsx";
+import BrandLogo from "./components/BrandLogo.jsx";
+import StartupSplash from "./components/StartupSplash.jsx";
 import { publicApiFetch } from "./utils/apiClient.js";
 const AccountModal = lazy(() => import("./components/AccountModal.jsx"));
 import { 
@@ -618,6 +620,7 @@ export default function App() {
 
   return (
     <div className="h-screen w-full max-w-full bg-[#060914] text-white flex flex-col overflow-hidden font-sans selection:bg-cyan-400 selection:text-slate-950">
+      <StartupSplash />
       {/* Create Playlist Modal */}
       {showCreatePlaylistModal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200">
@@ -855,10 +858,8 @@ export default function App() {
           {/* Top Brand & Navigation Card */}
           <div className="bg-[#111829]/80 rounded-xl p-3 space-y-3 border border-white/5">
             {/* JOYSON VIBES — AuraBeat Brand Logo */}
-            <div className="flex items-center gap-2.5 px-2 py-1">
-              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center text-slate-950 shadow-lg shadow-cyan-500/30 flex-shrink-0">
-                <Headphones className="w-4 h-4 fill-current stroke-[2.5]" />
-              </div>
+            <div className="flex items-center gap-2.5 px-1.5 py-1">
+              <BrandLogo size={40} className="drop-shadow-[0_4px_14px_rgba(34,211,238,0.32)]" />
               <div className="min-w-0">
                 <div className="text-[10px] font-extrabold text-cyan-300 tracking-[0.16em] uppercase leading-tight truncate">
                   JOYSON VIBES
@@ -1039,6 +1040,11 @@ export default function App() {
         <main className="flex-1 min-w-0 bg-[#0b101d] rounded-xl flex flex-col min-h-0 overflow-hidden relative border border-cyan-500/15">
           {/* Top Sticky Navigation Header Bar */}
           <header className="h-16 px-3 sm:px-6 flex items-center justify-between z-30 bg-[#0b101d]/95 backdrop-blur-sm md:backdrop-blur-md border-b border-white/10 flex-shrink-0 gap-2 sm:gap-3">
+            {/* Left: Mobile Brand Mark */}
+            <div className="flex md:hidden items-center flex-shrink-0" title="JOYSON VIBES — AuraBeat">
+              <BrandLogo size={32} className="drop-shadow-[0_2px_10px_rgba(34,211,238,0.3)]" />
+            </div>
+
             {/* Left: Back / Forward history arrows */}
             <div className="hidden sm:flex items-center gap-1.5 flex-shrink-0">
               <button

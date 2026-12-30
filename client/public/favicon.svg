@@ -1,18 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="JOYSON VIBES — AuraBeat">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="JOYSON VIBES — AuraBeat">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1224"/>
+      <stop offset="0%" stop-color="#101a33"/>
+      <stop offset="55%" stop-color="#080e1f"/>
       <stop offset="100%" stop-color="#050814"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#2563eb"/>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.6"/>
+      <stop offset="55%" stop-color="#3b82f6" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#8b5cf6" stop-opacity="0.55"/>
+    </linearGradient>
+    <radialGradient id="gc" cx="38%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gp" cx="68%" cy="62%" r="46%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="phone" x1="15%" y1="20%" x2="88%" y2="82%">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="38%" stop-color="#22d3ee"/>
+      <stop offset="72%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+    <linearGradient id="eq" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="50%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#cffafe"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="16" fill="url(#bg)"/>
-  <circle cx="32" cy="32" r="24" fill="url(#accent)" opacity="0.16"/>
-  <circle cx="32" cy="32" r="20" fill="url(#accent)"/>
-  <path d="M20 34v-2a12 12 0 0 1 24 0v2" fill="none" stroke="#060914" stroke-width="3.6" stroke-linecap="round"/>
-  <rect x="17.5" y="32" width="6.5" height="11" rx="3" fill="#060914"/>
-  <rect x="40" y="32" width="6.5" height="11" rx="3" fill="#060914"/>
+  <rect x="4" y="4" width="92" height="92" rx="24" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.2"/>
+  <rect x="5" y="5" width="90" height="90" rx="23" fill="url(#gc)"/>
+  <rect x="5" y="5" width="90" height="90" rx="23" fill="url(#gp)"/>
+  <path d="M21 56 C21 22, 79 22, 79 56" fill="none" stroke="url(#phone)" stroke-width="13" stroke-linecap="round" opacity="0.2"/>
+  <path d="M21 56 C21 22, 79 22, 79 56" fill="none" stroke="url(#phone)" stroke-width="7.2" stroke-linecap="round"/>
+  <rect x="14.5" y="49" width="11.5" height="26" rx="5.75" fill="url(#phone)"/>
+  <rect x="74" y="49" width="11.5" height="26" rx="5.75" fill="url(#phone)"/>
+  <rect x="33.5" y="51" width="5.2" height="15" rx="2.6" fill="url(#eq)"/>
+  <rect x="40.8" y="44" width="5.2" height="29" rx="2.6" fill="url(#eq)"/>
+  <rect x="48.1" y="39" width="5.2" height="39" rx="2.6" fill="url(#eq)"/>
+  <rect x="55.4" y="44.5" width="5.2" height="28" rx="2.6" fill="url(#eq)"/>
+  <rect x="62.7" y="51.5" width="5.2" height="14" rx="2.6" fill="url(#eq)"/>
 </svg>

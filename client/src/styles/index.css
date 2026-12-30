@@ -34,6 +34,133 @@
   .aura-glow-orb-blue {
     background: radial-gradient(circle, rgba(37, 99, 235, 0.22) 0%, rgba(37, 99, 235, 0.08) 40%, transparent 72%);
   }
+
+  /* JOYSON VIBES startup splash & equalizer animations (GPU-only transform/opacity) */
+  @keyframes jvLogoReveal {
+    0% { opacity: 0; transform: translate3d(0, 14px, 0) scale(0.86); }
+    100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  }
+
+  @keyframes jvTextReveal {
+    0% { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.97); }
+    100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  }
+
+  @keyframes jvLineSweep {
+    0% { opacity: 0; transform: scaleX(0.1); }
+    100% { opacity: 0.9; transform: scaleX(1); }
+  }
+
+  @keyframes jvHaloPulse {
+    0% { opacity: 0; transform: translate(-50%, -50%) scale(0.75); }
+    50% { opacity: 0.85; transform: translate(-50%, -50%) scale(1.04); }
+    100% { opacity: 0.55; transform: translate(-50%, -50%) scale(1); }
+  }
+
+  @keyframes jvRingGlow {
+    0% { opacity: 0; transform: scale(0.95); }
+    50% { opacity: 0.7; transform: scale(1.16); }
+    100% { opacity: 0.25; transform: scale(1.08); }
+  }
+
+  @keyframes jvEqPulseA {
+    0%, 100% { transform: scaleY(0.42); }
+    50% { transform: scaleY(1.05); }
+  }
+
+  @keyframes jvEqPulseB {
+    0%, 100% { transform: scaleY(0.88); }
+    45% { transform: scaleY(0.36); }
+    80% { transform: scaleY(1.06); }
+  }
+
+  @keyframes jvEqPulseC {
+    0%, 100% { transform: scaleY(0.5); }
+    38% { transform: scaleY(1.06); }
+    72% { transform: scaleY(0.38); }
+  }
+
+  .jv-splash-halo {
+    background: radial-gradient(circle, rgba(34, 211, 238, 0.22) 0%, rgba(59, 130, 246, 0.14) 36%, rgba(139, 92, 246, 0.1) 58%, transparent 74%);
+    animation: jvHaloPulse 1.6s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    will-change: transform, opacity;
+  }
+
+  .jv-splash-ring {
+    background: radial-gradient(circle, rgba(34, 211, 238, 0.28) 0%, rgba(139, 92, 246, 0.14) 55%, transparent 75%);
+    opacity: 0;
+    animation: jvRingGlow 1.3s ease-out 0.12s forwards;
+    will-change: transform, opacity;
+  }
+
+  .jv-splash-orb {
+    opacity: 0.7;
+  }
+
+  .jv-splash-orb-delayed {
+    opacity: 0.65;
+  }
+
+  .jv-splash-logo {
+    opacity: 0;
+    animation: jvLogoReveal 0.62s cubic-bezier(0.22, 1, 0.36, 1) 0.04s forwards;
+    will-change: transform, opacity;
+  }
+
+  .jv-splash-title {
+    opacity: 0;
+    animation: jvTextReveal 0.56s cubic-bezier(0.22, 1, 0.36, 1) 0.5s forwards;
+    will-change: transform, opacity;
+  }
+
+  .jv-neon-text {
+    filter: drop-shadow(0 0 14px rgba(34, 211, 238, 0.45));
+  }
+
+  .jv-splash-tagline {
+    opacity: 0;
+    animation: jvTextReveal 0.5s cubic-bezier(0.22, 1, 0.36, 1) 0.8s forwards;
+    will-change: transform, opacity;
+  }
+
+  .jv-splash-line {
+    opacity: 0;
+    transform-origin: center;
+    animation: jvLineSweep 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.9s forwards;
+    will-change: transform, opacity;
+  }
+
+  .jv-eq-bar {
+    transform-box: fill-box;
+    transform-origin: center;
+    will-change: transform;
+  }
+
+  .jv-eq-bar-1 { animation: jvEqPulseA 0.72s ease-in-out 0.18s infinite; }
+  .jv-eq-bar-2 { animation: jvEqPulseB 0.64s ease-in-out 0.24s infinite; }
+  .jv-eq-bar-3 { animation: jvEqPulseC 0.58s ease-in-out 0.16s infinite; }
+  .jv-eq-bar-4 { animation: jvEqPulseB 0.68s ease-in-out 0.28s infinite reverse; }
+  .jv-eq-bar-5 { animation: jvEqPulseA 0.76s ease-in-out 0.2s infinite; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jv-splash-logo,
+  .jv-splash-title,
+  .jv-splash-tagline,
+  .jv-splash-line,
+  .jv-splash-halo,
+  .jv-splash-ring {
+    opacity: 1 !important;
+    transform: none !important;
+    animation: none !important;
+  }
+  .jv-splash-halo {
+    transform: translate(-50%, -50%) !important;
+  }
+  .jv-eq-bar {
+    animation: none !important;
+    transform: none !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
