@@ -1,6 +1,7 @@
 // src/App.jsx
 import React, { useState, useEffect, useRef, useCallback, Suspense, lazy } from "react";
 import Player from "./components/Player.jsx";
+import MyMusic from "./components/MyMusic.jsx";
 import BrandLogo from "./components/BrandLogo.jsx";
 import StartupSplash from "./components/StartupSplash.jsx";
 import DiscoveryHome, { PlaylistSkeleton } from "./components/DiscoveryHome.jsx";
@@ -32,6 +33,7 @@ import {
   Flame,
   Globe2,
   Headphones,
+  HardDrive,
   Music,
   FolderPlus,
   Play,
@@ -112,7 +114,11 @@ export default function App() {
   const [showMobileModal, setShowMobileModal] = useState(false);
   const [mobileUrl, setMobileUrl] = useState("http://192.168.1.105:5173");
   const [copiedUrl, setCopiedUrl] = useState(false);
-  const [activeTab, setActiveTab] = useState("home"); // "home" | "search" | "library"
+  const [activeTab, setActiveTab] = useState("home"); // "home" | "search" | "library" | "local"
+  const [mediaSessionOwner, setMediaSessionOwner] = useState("online"); // "online" | "local"
+  const [pauseOnlineSignal, setPauseOnlineSignal] = useState(0);
+  const [pauseLocalSignal, setPauseLocalSignal] = useState(0);
+  const [localPlaybackInfo, setLocalPlaybackInfo] = useState({ hasTrack: false, title: "", artist: "", isPlaying: false });
   const [isListening, setIsListening] = useState(false);
 
   // User Custom Playlists State
@@ -167,6 +173,24 @@ export default function App() {
 
   const handleOpenLibraryTab = useCallback(() => {
     setActiveTab("library");
+  }, []);
+
+  const handleOpenLocalTab = useCallback(() => {
+    setActiveTab("local");
+  }, []);
+
+  const handleClaimLocalMediaSession = useCallback(() => {
+    setMediaSessionOwner("local");
+    setPauseOnlineSignal((n) => n + 1);
+  }, []);
+
+  const handleClaimOnlineMediaSession = useCallback(() => {
+    setMediaSessionOwner("online");
+    setPauseLocalSignal((n) => n + 1);
+  }, []);
+
+  const handleLocalPlaybackStateChange = useCallback((info) => {
+    setLocalPlaybackInfo(info);
   }, []);
 
   // Public Spotify Playlist URL Importer State (No OAuth or Premium required)
@@ -944,6 +968,19 @@ export default function App() {
                 <Library className={`w-4 h-4 ${activeTab === "library" ? "text-cyan-300" : "text-slate-400"}`} />
                 <span>Your Library</span>
               </button>
+
+              <button
+                type="button"
+                onClick={handleOpenLocalTab}
+                className={`w-full flex items-center gap-3.5 px-3 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+                  activeTab === "local"
+                    ? "text-white bg-cyan-500/15 border border-cyan-400/25 shadow-sm"
+                    : "text-slate-400 hover:text-white hover:bg-white/[0.06] border border-transparent"
+                }`}
+              >
+                <HardDrive className={`w-4 h-4 ${activeTab === "local" ? "text-cyan-300" : "text-slate-400"}`} />
+                <span>My Music</span>
+              </button>
             </nav>
           </div>
 
@@ -1653,6 +1690,19 @@ export default function App() {
                     </p>
                   </button>
 
+                  {/* My Music (Personal Local Audio) Card */}
+                  <button
+                    type="button"
+                    onClick={handleOpenLocalTab}
+                    className="col-span-2 sm:col-span-1 lg:col-span-2 p-5 rounded-2xl bg-[#0e1629] hover:bg-[#162340] border border-cyan-500/30 hover:border-cyan-400/50 text-left cursor-pointer transition-all flex flex-col justify-end min-h-[140px]"
+                  >
+                    <HardDrive className="w-7 h-7 text-cyan-300 mb-2" />
+                    <h3 className="text-base font-black text-white">My Music</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Personal local audio files • Never uploaded
+                    </p>
+                  </button>
+
                   {/* User Created Playlists */}
                   {userPlaylists.map((pl) => (
                     <button
@@ -1722,31 +1772,65 @@ export default function App() {
               </div>
             )}
 
-            {/* Persistent Player Component (Never unmounts across Home, Search, or Library!) */}
+            {/* Compact banner when local audio plays while browsing other tabs */}
+            {activeTab !== "local" && localPlaybackInfo.isPlaying && localPlaybackInfo.hasTrack && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-cyan-950/70 border border-cyan-400/35 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <HardDrive className="w-4 h-4 text-cyan-300 flex-shrink-0" />
+                  <p className="text-xs text-cyan-100 truncate">
+                    <span className="font-bold">Playing from My Music:</span> {localPlaybackInfo.title}
+                    {localPlaybackInfo.artist ? ` — ${localPlaybackInfo.artist}` : ""}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenLocalTab}
+                  className="px-3 py-1 rounded-full bg-cyan-400/20 hover:bg-cyan-400/30 border border-cyan-400/40 text-cyan-200 text-[11px] font-bold flex-shrink-0 cursor-pointer"
+                >
+                  Open
+                </button>
+              </div>
+            )}
+
+            {/* Persistent My Music Local Audio Player (Never unmounts so background playback continues across tabs!) */}
+            <MyMusic
+              visible={activeTab === "local"}
+              mediaSessionOwner={mediaSessionOwner}
+              pauseSignal={pauseLocalSignal}
+              onClaimMediaSession={handleClaimLocalMediaSession}
+              onPlaybackStateChange={handleLocalPlaybackStateChange}
+            />
+
+            {/* Persistent Player Component (Never unmounts across Home, Search, Library, or My Music!) */}
             {playlist && (
-              <Player 
-                playlist={playlist} 
-                userPlaylists={userPlaylists}
-                onOpenImportModal={() => setShowSpotifyModal(true)}
-                autoShowLyrics={autoShowLyrics}
-                onRefreshPlaylist={handleMoodSubmit}
-                onSelectLanguage={handleLanguageSelect}
-                onAddTrackToPlaylist={handleAddTrackToPlaylist}
-                onCreatePlaylist={() => setShowCreatePlaylistModal(true)}
-                activeTab={activeTab}
-                onTrackPlayed={handleTrackPlayed}
-                onLikedChange={handleLikedChange}
-                playExternalTrack={playExternalTrack}
-              />
+              <div className={activeTab === "local" ? "hidden" : ""}>
+                <Player
+                  playlist={playlist}
+                  userPlaylists={userPlaylists}
+                  onOpenImportModal={() => setShowSpotifyModal(true)}
+                  autoShowLyrics={autoShowLyrics}
+                  onRefreshPlaylist={handleMoodSubmit}
+                  onSelectLanguage={handleLanguageSelect}
+                  onAddTrackToPlaylist={handleAddTrackToPlaylist}
+                  onCreatePlaylist={() => setShowCreatePlaylistModal(true)}
+                  activeTab={activeTab}
+                  onTrackPlayed={handleTrackPlayed}
+                  onLikedChange={handleLikedChange}
+                  playExternalTrack={playExternalTrack}
+                  mediaSessionOwner={mediaSessionOwner}
+                  pauseSignal={pauseOnlineSignal}
+                  onClaimMediaSession={handleClaimOnlineMediaSession}
+                />
+              </div>
             )}
           </div>
 
           {/* Mobile Bottom Navigation Bar (Hidden on Desktop) */}
-          <nav aria-label="Mobile navigation" className="md:hidden h-16 bg-[#070d1d]/95 backdrop-blur-sm border-t border-cyan-500/20 flex items-center justify-around z-30 flex-shrink-0 px-2">
+          <nav aria-label="Mobile navigation" className="md:hidden h-16 bg-[#070d1d]/95 backdrop-blur-sm border-t border-cyan-500/20 flex items-center justify-around z-30 flex-shrink-0 px-1">
             <button
               type="button"
               onClick={() => setActiveTab("home")}
-              className={`min-h-[44px] min-w-[60px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "home" ? "text-cyan-300" : "text-slate-400"}`}
+              className={`min-h-[44px] min-w-[54px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "home" ? "text-cyan-300" : "text-slate-400"}`}
             >
               <Home className="w-5 h-5" />
               <span className="text-[10px] font-bold">Home</span>
@@ -1754,7 +1838,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleOpenSearchTab}
-              className={`min-h-[44px] min-w-[60px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "search" ? "text-cyan-300" : "text-slate-400"}`}
+              className={`min-h-[44px] min-w-[54px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "search" ? "text-cyan-300" : "text-slate-400"}`}
             >
               <Search className="w-5 h-5" />
               <span className="text-[10px] font-bold">Search</span>
@@ -1762,18 +1846,26 @@ export default function App() {
             <button
               type="button"
               onClick={handleOpenLibraryTab}
-              className={`min-h-[44px] min-w-[60px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "library" ? "text-cyan-300" : "text-slate-400"}`}
+              className={`min-h-[44px] min-w-[54px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "library" ? "text-cyan-300" : "text-slate-400"}`}
             >
               <Library className="w-5 h-5" />
               <span className="text-[10px] font-bold">Library</span>
             </button>
             <button
               type="button"
+              onClick={handleOpenLocalTab}
+              className={`min-h-[44px] min-w-[54px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${activeTab === "local" ? "text-cyan-300" : "text-slate-400"}`}
+            >
+              <HardDrive className="w-5 h-5" />
+              <span className="text-[10px] font-bold">My Music</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setShowMobileModal(true)}
-              className="min-h-[44px] min-w-[60px] flex flex-col items-center justify-center gap-1 text-slate-400 cursor-pointer"
+              className="min-h-[44px] min-w-[54px] flex flex-col items-center justify-center gap-1 text-slate-400 cursor-pointer"
             >
               <QrCode className="w-5 h-5 text-cyan-300" />
-              <span className="text-[10px] font-bold">Phone App</span>
+              <span className="text-[10px] font-bold">Phone</span>
             </button>
           </nav>
         </main>

@@ -701,7 +701,10 @@ export default function Player({
   activeTab = "home",
   onTrackPlayed = null,
   onLikedChange = null,
-  playExternalTrack = null
+  playExternalTrack = null,
+  mediaSessionOwner = "online",
+  pauseSignal = 0,
+  onClaimMediaSession = null
 }) {
   const { 
     mood,
@@ -842,6 +845,9 @@ export default function Player({
   currentTrackRef.current = currentTrack;
   const activeEngineRef = useRef(activePlaybackEngine);
   activeEngineRef.current = activePlaybackEngine;
+  const mediaSessionOwnerRef = useRef(mediaSessionOwner);
+  mediaSessionOwnerRef.current = mediaSessionOwner;
+  const lastExternalPauseSignalRef = useRef(pauseSignal);
   const handleNextTrackRef = useRef(null);
   const handlePrevTrackRef = useRef(null);
   const handleSeekToTimeRef = useRef(null);
@@ -922,7 +928,7 @@ export default function Player({
             lastReportedDurationRef.current = ytDur;
             setDuration(ytDur);
           }
-          if ('mediaSession' in navigator) {
+          if (mediaSessionOwnerRef.current === 'online' && 'mediaSession' in navigator) {
             navigator.mediaSession.playbackState = actuallyPlaying ? 'playing' : 'paused';
           }
           if (actuallyPlaying && wakeLockActive) {
@@ -938,7 +944,7 @@ export default function Player({
             lastReportedTimeRef.current = audioRef.current.currentTime;
             setCurrentTime(audioRef.current.currentTime);
           }
-          if ('mediaSession' in navigator) {
+          if (mediaSessionOwnerRef.current === 'online' && 'mediaSession' in navigator) {
             navigator.mediaSession.playbackState = actuallyPlaying ? 'playing' : 'paused';
           }
           if (actuallyPlaying && wakeLockActive) {
@@ -1364,7 +1370,7 @@ export default function Player({
 
   // MediaSession Metadata & Fresh Ref-Backed Lock-Screen Controls
   useEffect(() => {
-    if (!('mediaSession' in navigator) || !activeTrack) return;
+    if (mediaSessionOwner !== 'online' || !('mediaSession' in navigator) || !activeTrack) return;
     try {
       const hasArtwork = Boolean(activeTrack.artworkUrl);
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -1386,11 +1392,11 @@ export default function Player({
       });
       navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
     } catch (e) {}
-  }, [activeTrack?.title, activeTrack?.artist, activeTrack?.artworkUrl, isPlaying, vibeTitle]);
+  }, [mediaSessionOwner, activeTrack?.title, activeTrack?.artist, activeTrack?.artworkUrl, isPlaying, vibeTitle]);
 
   // Register MediaSession action handlers once via always-fresh refs (prevents stale closures & play/pause flip bugs)
   useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
+    if (mediaSessionOwner !== 'online' || !('mediaSession' in navigator)) return;
     const safeSet = (action, handler) => {
       try {
         navigator.mediaSession.setActionHandler(action, handler);
@@ -1409,15 +1415,17 @@ export default function Player({
     safeSet("seekbackward", (details) => handleSkipSecondsRef.current?.(-(details?.seekOffset || 10)));
 
     return () => {
-      for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto", "seekforward", "seekbackward"]) {
-        safeSet(action, null);
+      if (mediaSessionOwnerRef.current === 'online') {
+        for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto", "seekforward", "seekbackward"]) {
+          safeSet(action, null);
+        }
       }
     };
-  }, []);
+  }, [mediaSessionOwner]);
 
   // Throttled MediaSession position state for accurate lock-screen seek bars
   useEffect(() => {
-    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (mediaSessionOwner !== 'online' || !('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
     if (!activeTrack || !duration || duration <= 0 || !Number.isFinite(duration)) return;
     const now = Date.now();
     if (isPlaying && now - lastMediaPositionPushRef.current < 1000) return;
@@ -1430,7 +1438,7 @@ export default function Player({
         position: safePos
       });
     } catch (e) {}
-  }, [activeTrack?.title, currentTime, duration, playbackSpeed, isPlaying, seekRevision]);
+  }, [mediaSessionOwner, activeTrack?.title, currentTime, duration, playbackSpeed, isPlaying, seekRevision]);
 
   // Save liked songs to localStorage
   const toggleLike = (track) => {
@@ -1769,6 +1777,9 @@ export default function Player({
 
     pendingSeekRef.current = null;
     lastReportedTimeRef.current = -1;
+    if (typeof onClaimMediaSession === "function") {
+      onClaimMediaSession();
+    }
     setCurrentTrack(track);
     setCurrentTime(0);
     setIsPlaying(false);
@@ -2121,18 +2132,28 @@ export default function Player({
     }
     if (audioRef.current) audioRef.current.pause();
     setIsPlaying(false);
-    if ('mediaSession' in navigator) {
+    if (mediaSessionOwnerRef.current === 'online' && 'mediaSession' in navigator) {
       try { navigator.mediaSession.playbackState = 'paused'; } catch (e) {}
     }
   };
 
+  useEffect(() => {
+    if (pauseSignal !== lastExternalPauseSignalRef.current) {
+      lastExternalPauseSignalRef.current = pauseSignal;
+      pausePlayback();
+    }
+  }, [pauseSignal]);
+
   const resumePlayback = () => {
+    if (typeof onClaimMediaSession === "function") {
+      onClaimMediaSession();
+    }
     if (autoShowLyrics) setShowLyrics(true);
     if (activePlaybackEngine === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
       try {
         ytPlayerRef.current.playVideo();
         setIsPlaying(true);
-        if ('mediaSession' in navigator) {
+        if (mediaSessionOwnerRef.current === 'online' && 'mediaSession' in navigator) {
           try { navigator.mediaSession.playbackState = 'playing'; } catch (e) {}
         }
       } catch (e) {
@@ -2141,7 +2162,7 @@ export default function Player({
     } else if (activePlaybackEngine === 'audio' && audioRef.current && audioRef.current.src) {
       audioRef.current.play().then(() => {
         setIsPlaying(true);
-        if ('mediaSession' in navigator) {
+        if (mediaSessionOwnerRef.current === 'online' && 'mediaSession' in navigator) {
           try { navigator.mediaSession.playbackState = 'playing'; } catch (e) {}
         }
       }).catch(() => playTrack(activeTrack));
