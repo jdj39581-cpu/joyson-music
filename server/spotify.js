@@ -159,11 +159,75 @@ function clearSpotifyPlaylistCache() {
   spotifyPlaylistCache.clear();
 }
 
+const ALLOWED_SPOTIFY_REDIRECT_HOSTS = new Set([
+  'spotify.link',
+  'spoti.fi',
+  'open.spotify.com'
+]);
+
+function validateAllowedSpotifyUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.port) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_SPOTIFY_REDIRECT_HOSTS.has(host)) return null;
+  return parsed;
+}
+
+/**
+ * Safely resolve Spotify shortlinks (spotify.link / spoti.fi) by validating every redirect hop
+ * against an exact Spotify hostname allowlist to prevent SSRF.
+ */
+async function resolveSpotifyShortlink(rawUrl, options = {}) {
+  const httpClient = options.httpClient || axios;
+  const maxHops = 5;
+  let current = validateAllowedSpotifyUrl(rawUrl);
+  if (!current) {
+    throw new Error('Disallowed Spotify short link host.');
+  }
+
+  for (let hop = 0; hop < maxHops; hop++) {
+    if (current.hostname.toLowerCase() === 'open.spotify.com') {
+      return current.toString();
+    }
+    const res = await httpClient.head(current.toString(), {
+      maxRedirects: 0,
+      timeout: 5000,
+      validateStatus: (status) => status >= 200 && status < 400
+    });
+    const location = res?.headers?.location || res?.headers?.Location;
+    if (!location) {
+      return res?.request?.res?.responseUrl && validateAllowedSpotifyUrl(res.request.res.responseUrl)
+        ? res.request.res.responseUrl
+        : current.toString();
+    }
+    let nextUrl;
+    try {
+      nextUrl = new URL(String(location), current.toString());
+    } catch {
+      throw new Error('Invalid redirect URL from Spotify short link.');
+    }
+    const validated = validateAllowedSpotifyUrl(nextUrl.toString());
+    if (!validated) {
+      throw new Error('Blocked unsafe redirect from Spotify short link.');
+    }
+    current = validated;
+  }
+
+  throw new Error('Too many redirects while resolving Spotify short link.');
+}
+
 /**
  * Validate and extract a Spotify playlist ID from a URL, URI, shortlink, or bare ID.
  * Rejects non-Spotify URLs and non-playlist Spotify links (tracks/albums/etc.).
  */
-async function parseSpotifyPlaylistId(playlistIdOrUrl) {
+async function parseSpotifyPlaylistId(playlistIdOrUrl, options = {}) {
   let raw = String(playlistIdOrUrl || '').trim();
   if (!raw) {
     const err = new Error('Please paste a public Spotify playlist URL.');
@@ -172,13 +236,10 @@ async function parseSpotifyPlaylistId(playlistIdOrUrl) {
     throw err;
   }
 
-  // Only resolve known Spotify shortlinks
+  // Only resolve known Spotify shortlinks with strict per-hop host allowlist
   if (/^https?:\/\/(spotify\.link|spoti\.fi)\//i.test(raw)) {
     try {
-      const redirectRes = await axios.head(raw, { maxRedirects: 5, timeout: 5000 });
-      if (redirectRes.request?.res?.responseUrl) {
-        raw = redirectRes.request.res.responseUrl;
-      }
+      raw = await resolveSpotifyShortlink(raw, options);
     } catch (e) {
       const err = new Error('Could not resolve Spotify short link. Please paste the full open.spotify.com/playlist/... URL.');
       err.statusCode = 400;
@@ -648,13 +709,15 @@ async function getUserSavedTracks(userAccessToken, maxPages = 4) {
  */
 async function getSpotifyPlaylist(playlistIdOrUrl, userAccessToken = null) {
   let playlistId = (playlistIdOrUrl || '').trim();
-  if (playlistId.includes('spotify.link') || playlistId.includes('spoti.fi')) {
+  if (/^https?:\/\/(spotify\.link|spoti\.fi)\//i.test(playlistId)) {
     try {
-      const redirectRes = await axios.head(playlistId, { maxRedirects: 5, timeout: 5000 });
-      if (redirectRes.request?.res?.responseUrl) {
-        playlistId = redirectRes.request.res.responseUrl;
-      }
-    } catch (e) {}
+      playlistId = await resolveSpotifyShortlink(playlistId);
+    } catch (e) {
+      const err = new Error('Could not resolve Spotify short link safely. Please paste the full https://open.spotify.com/playlist/... URL.');
+      err.statusCode = 400;
+      err.code = 'INVALID_SPOTIFY_URL';
+      throw err;
+    }
   }
 
   const match = playlistId.match(/playlist[\/:]([a-zA-Z0-9]+)/);
@@ -1007,6 +1070,7 @@ async function createAndPopulateSpotifyPlaylist(userAccessToken, spotifyUserId, 
 module.exports = {
   SPOTIFY_SCOPES,
   parseSpotifyPlaylistId,
+  resolveSpotifyShortlink,
   getAccessToken,
   importSpotifyPlaylist,
   clearSpotifyPlaylistCache,

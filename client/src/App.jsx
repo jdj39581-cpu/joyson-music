@@ -230,19 +230,21 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const gErr = params.get("google_error");
-    const gLinkToken = params.get("google_link_token");
-    const gLinkEmail = params.get("google_link_email");
     if (gErr) {
       setGoogleAuthError(gErr);
       setShowAccountModal(true);
     }
+
+    const rawHash = window.location.hash || "";
+    const hashParams = new URLSearchParams(rawHash.startsWith("#") ? rawHash.slice(1) : rawHash);
+    const gLinkToken = hashParams.get("google_link_token");
+    const gLinkEmail = hashParams.get("google_link_email");
     if (gLinkToken && gLinkEmail) {
       setGoogleLinkPending({ linkToken: gLinkToken, email: gLinkEmail });
       setShowAccountModal(true);
     }
 
-    const hash = window.location.hash;
-    const justSignedInGoogle = hash.includes("google_signed_in=1");
+    const justSignedInGoogle = hashParams.get("google_signed_in") === "1";
 
     if (gErr || gLinkToken || justSignedInGoogle) {
       window.history.replaceState(null, "", window.location.pathname);

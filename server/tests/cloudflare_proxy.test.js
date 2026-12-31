@@ -490,7 +490,7 @@ test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, i
   assert.equal(hdrRes.headers.get('X-AuraBeat-Cache'), 'MISS-KV-STORED');
 
   // 5. Invalidating a bad video ID removes only that ID (preserving remaining candidate), then deletes entry when empty
-  global.fetch = async () => new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  global.fetch = async () => new Response(JSON.stringify({ success: true, evicted: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 
   const inv1 = await onRequest(
     createContext(
@@ -524,7 +524,7 @@ test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, i
   assert.equal(store.has(buildYtKvKey('Sanam Re', 'Mithoon')), true);
 
   // Removing the last valid ID deletes the KV entry cleanly
-  global.fetch = async () => new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  global.fetch = async () => new Response(JSON.stringify({ success: true, evicted: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   await onRequest(
     createContext(
       new Request('https://joyson-vibes.com/api/candidate-videos/invalidate', {

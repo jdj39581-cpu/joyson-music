@@ -93,19 +93,42 @@ const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
 ]);
 
 export function buildProxyTargetUrl(requestUrl) {
+  const rawStr = String(requestUrl || '');
+  // Extract raw path before WHATWG URL normalization collapses backslashes, double slashes, or dot-segments
+  const schemeIdx = rawStr.indexOf('://');
+  const rawAfterOrigin = schemeIdx >= 0 ? rawStr.slice(rawStr.indexOf('/', schemeIdx + 3)) : rawStr;
+  const rawPath = (rawAfterOrigin.split(/[?#]/)[0] || '').toLowerCase();
+  if (
+    !rawPath.startsWith('/api/') ||
+    rawPath.includes('//') ||
+    /\/\.{1,2}(\/|$)/.test(rawPath) ||
+    rawPath.includes('%2e') ||
+    rawPath.includes('%2f') ||
+    rawPath.includes('%25') ||
+    rawPath.includes('\\') ||
+    rawPath.includes('%5c')
+  ) {
+    return null;
+  }
+
   const incomingUrl = new URL(requestUrl);
-  if (!incomingUrl.pathname.startsWith('/api/')) {
+  if (!incomingUrl.pathname.startsWith('/api/') || incomingUrl.pathname.includes('//')) {
     return null;
   }
 
   // Strictly lock destination to FIXED_BACKEND_ORIGIN — never allow arbitrary origins or protocol-relative paths.
   const safePath = incomingUrl.pathname.replace(/^\/+/, '/');
-  if (safePath.startsWith('//') || !safePath.startsWith('/api/')) {
+  if (safePath.startsWith('//') || !safePath.startsWith('/api/') || safePath.includes('//')) {
     return null;
   }
 
   const targetUrl = new URL(safePath + incomingUrl.search, FIXED_BACKEND_ORIGIN);
-  if (targetUrl.origin !== FIXED_BACKEND_ORIGIN) {
+  if (
+    targetUrl.origin !== FIXED_BACKEND_ORIGIN ||
+    !targetUrl.pathname.startsWith('/api/') ||
+    targetUrl.pathname.includes('//') ||
+    /\/\.{1,2}(\/|$)/.test(targetUrl.pathname)
+  ) {
     return null;
   }
   return { incomingUrl, targetUrl };
@@ -307,25 +330,36 @@ export async function onRequest(context) {
     }
   }
 
-  // 3. Synchronize invalidation in shared KV only after backend confirms valid invalidation
+  // 3. Synchronize invalidation in shared KV only after backend explicitly confirms evicted === true
   if (isCandidateInvalidate && kv && invalidatePayload && upstream.ok) {
-    runInBackground(
-      context,
-      (async () => {
-        const existing = await kv.get(invalidatePayload.key, { type: 'json' });
-        const currentIds = getValidVideoIds(existing?.videoIds);
-        const remaining = currentIds.filter(id => id !== invalidatePayload.badId);
-        if (remaining.length > 0 && typeof kv.put === 'function') {
-          await kv.put(
-            invalidatePayload.key,
-            JSON.stringify({ videoIds: remaining, savedAt: Date.now() }),
-            { expirationTtl: YT_KV_TTL_SECONDS }
-          );
-        } else if (currentIds.length > 0 && typeof kv.delete === 'function') {
-          await kv.delete(invalidatePayload.key);
-        }
-      })()
-    );
+    const invText = await upstream.text();
+    responseBody = invText;
+    let shouldEvictKv = false;
+    if (upstreamContentType.includes('application/json')) {
+      try {
+        const invData = JSON.parse(invText);
+        shouldEvictKv = invData?.evicted === true;
+      } catch (e) {}
+    }
+    if (shouldEvictKv) {
+      runInBackground(
+        context,
+        (async () => {
+          const existing = await kv.get(invalidatePayload.key, { type: 'json' });
+          const currentIds = getValidVideoIds(existing?.videoIds);
+          const remaining = currentIds.filter(id => id !== invalidatePayload.badId);
+          if (remaining.length > 0 && typeof kv.put === 'function') {
+            await kv.put(
+              invalidatePayload.key,
+              JSON.stringify({ videoIds: remaining, savedAt: Date.now() }),
+              { expirationTtl: YT_KV_TTL_SECONDS }
+            );
+          } else if (currentIds.length > 0 && typeof kv.delete === 'function') {
+            await kv.delete(invalidatePayload.key);
+          }
+        })()
+      );
+    }
   }
 
   // Build response headers while preserving every Set-Cookie independently (never comma-folded).

@@ -373,14 +373,20 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ success: true });
 });
 
+const MAX_GOOGLE_LINK_ATTEMPTS = 5;
+
 app.patch('/api/auth/preferences', (req, res) => {
   const sessionCtx = getSessionContext(req, res, false);
   if (!sessionCtx.user) {
     return res.status(401).json({ error: 'Sign in required to save cloud account preferences.' });
   }
 
-  const updatedPrefs = updateUserPreferences(sessionCtx.user.id, req.body || {});
-  res.json({ preferences: updatedPrefs });
+  try {
+    const updatedPrefs = updateUserPreferences(sessionCtx.user.id, req.body);
+    res.json({ preferences: updatedPrefs });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message || 'Invalid preferences payload.' });
+  }
 });
 
 // Google OAuth 2.0 Login Flow (Separate User Identity Only - NEVER grants Spotify access)
@@ -469,10 +475,12 @@ app.get('/api/auth/google/callback', async (req, res) => {
         email: authResult.email,
         name: gUser.name || gUser.email?.split('@')[0],
         avatarUrl: gUser.picture,
+        attempts: 0,
         createdAt: Date.now()
       });
+      // Use URL fragment (#) so the link token is never sent in HTTP requests, server logs, or Referer headers
       return res.redirect(
-        `${cleanReturn}?google_link_token=${encodeURIComponent(linkToken)}&google_link_email=${encodeURIComponent(authResult.email)}`
+        `${cleanReturn}#google_link_token=${encodeURIComponent(linkToken)}&google_link_email=${encodeURIComponent(authResult.email)}`
       );
     }
 
@@ -522,6 +530,7 @@ app.post('/api/auth/google', async (req, res) => {
         email: authResult.email,
         name: info.name || info.email?.split('@')[0],
         avatarUrl: info.picture,
+        attempts: 0,
         createdAt: Date.now()
       });
       return res.status(409).json({
@@ -565,6 +574,14 @@ app.post('/api/auth/google/link', (req, res) => {
   }
 
   if (!verifyPassword(String(password), targetUser.passwordHash)) {
+    pending.attempts = (pending.attempts || 0) + 1;
+    if (pending.attempts >= MAX_GOOGLE_LINK_ATTEMPTS) {
+      pendingGoogleLinks.delete(linkToken);
+      return res.status(429).json({
+        error: 'Too many incorrect password attempts. Please click Continue with Google again.',
+        code: 'GOOGLE_LINK_LOCKED'
+      });
+    }
     return res.status(401).json({ error: 'Incorrect AuraBeat password. Account ownership could not be verified.' });
   }
 
@@ -801,7 +818,11 @@ app.get('/api/candidate-videos', async (req, res) => {
 });
 
 // Evict a cached YouTube video ID when the official IFrame player reports it deleted/private/unembeddable
-app.post('/api/candidate-videos/invalidate', createRateLimiter({ windowMs: 60 * 1000, max: 30 }), (req, res) => {
+app.post('/api/candidate-videos/invalidate', createRateLimiter({ windowMs: 60 * 1000, max: 10 }), (req, res) => {
+  const origin = req.headers.origin;
+  if (origin && !isAllowedOrigin(origin)) {
+    return res.status(403).json({ error: 'Forbidden origin.', code: 'ORIGIN_NOT_ALLOWED' });
+  }
   const { title, artist, videoId } = req.body || {};
   const cleanTitle = safeStr(title, 200);
   const cleanArtist = safeStr(artist, 200) || '';
@@ -814,7 +835,7 @@ app.post('/api/candidate-videos/invalidate', createRateLimiter({ windowMs: 60 * 
   const outcome = invalidateCachedVideoId(cleanTitle, cleanArtist, cleanId);
   res.json({
     success: true,
-    evicted: outcome.evicted,
+    evicted: outcome.evicted === true,
     remainingVideoIds: outcome.remainingVideoIds
   });
 });
@@ -1024,9 +1045,14 @@ app.post('/api/more-tracks', async (req, res) => {
   }
 });
 
-// SPA Fallback with explicit 404 guards for missing /api or /assets files
+// Proper JSON 404 handler for all unknown /api/* routes (any HTTP method)
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.', code: 'API_NOT_FOUND' });
+});
+
+// SPA Fallback with explicit 404 guards for missing /assets files
 app.get('*', (req, res) => {
-  if (req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
+  if (req.path.startsWith('/assets/')) {
     return res.status(404).send('Not Found');
   }
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -1045,7 +1071,8 @@ app._securityHelpers = {
   isTrustedProxyRequest,
   getClientIp,
   resolveGoogleRedirectUri,
-  resolveAllowedReturnUrl
+  resolveAllowedReturnUrl,
+  pendingGoogleLinks
 };
 
 module.exports = app;

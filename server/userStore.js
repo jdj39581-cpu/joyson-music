@@ -16,40 +16,97 @@ function ensureDataDir() {
   }
 }
 
-function loadStore() {
+function backupCorruptStoreFile(storePath) {
+  try {
+    if (!fs.existsSync(storePath)) return null;
+    const backupPath = `${storePath}.corrupt.${Date.now()}.bak`;
+    fs.copyFileSync(storePath, backupPath);
+    try { fs.chmodSync(backupPath, 0o600); } catch {}
+    return backupPath;
+  } catch (backupErr) {
+    console.error('Failed to back up corrupted user store file:', backupErr.message);
+    return null;
+  }
+}
+
+let storeCorrupted = false;
+
+function buildStoreTempPath(storePath) {
+  return `${storePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+}
+
+function loadStoreFromPath(storePath = STORE_PATH) {
   ensureDataDir();
-  if (!fs.existsSync(STORE_PATH)) {
+  if (!fs.existsSync(storePath)) {
     const initial = {
       meta: { sessionSecret: crypto.randomBytes(32).toString('hex') },
       users: {},
       guestSessions: {}
     };
-    saveStore(initial);
+    if (storePath === STORE_PATH) {
+      saveStore(initial);
+    }
     return initial;
   }
   try {
-    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    const raw = fs.readFileSync(storePath, 'utf8');
     const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('User store root must be a JSON object.');
+    }
     if (!parsed.meta) parsed.meta = { sessionSecret: crypto.randomBytes(32).toString('hex') };
     if (!parsed.meta.sessionSecret) parsed.meta.sessionSecret = crypto.randomBytes(32).toString('hex');
-    if (!parsed.users) parsed.users = {};
-    if (!parsed.guestSessions) parsed.guestSessions = {};
+    if (!parsed.users || typeof parsed.users !== 'object' || Array.isArray(parsed.users)) parsed.users = {};
+    if (!parsed.guestSessions || typeof parsed.guestSessions !== 'object' || Array.isArray(parsed.guestSessions)) parsed.guestSessions = {};
+    if (storePath === STORE_PATH) storeCorrupted = false;
     return parsed;
   } catch (err) {
-    const fallback = {
+    const backupPath = backupCorruptStoreFile(storePath);
+    if (storePath === STORE_PATH) {
+      storeCorrupted = true;
+    }
+    console.error(
+      `User store corruption detected (${err.name}).` +
+      (backupPath ? ` Preserved backup at ${path.basename(backupPath)}.` : ' Backup could not be written.') +
+      ' Refusing automatic overwrites until recovery is addressed.'
+    );
+    return {
       meta: { sessionSecret: crypto.randomBytes(32).toString('hex') },
       users: {},
-      guestSessions: {}
+      guestSessions: {},
+      _corrupted: true,
+      _backupPath: backupPath
     };
-    return fallback;
   }
 }
 
+function loadStore() {
+  return loadStoreFromPath(STORE_PATH);
+}
+
+function saveStoreToPath(store, storePath = STORE_PATH, options = {}) {
+  const isCorruptLocked = options.corruptLocked !== undefined
+    ? Boolean(options.corruptLocked)
+    : (storePath === STORE_PATH && storeCorrupted);
+  if (isCorruptLocked) {
+    const err = new Error('User store is locked after corruption detection to prevent overwriting the original file. Restore or move the corrupt store.json first.');
+    err.statusCode = 503;
+    err.code = 'STORE_RECOVERY_REQUIRED';
+    throw err;
+  }
+  const dir = path.dirname(storePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = buildStoreTempPath(storePath);
+  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpPath, storePath);
+  try { fs.chmodSync(storePath, 0o600); } catch {}
+  return tmpPath;
+}
+
 function saveStore(store) {
-  ensureDataDir();
-  const tmpPath = STORE_PATH + '.tmp.' + process.pid;
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+  return saveStoreToPath(store, STORE_PATH);
 }
 
 let storeCache = loadStore();
@@ -376,14 +433,100 @@ function linkGoogleToVerifiedUser(userId, { googleSub, name, avatarUrl }) {
   return user;
 }
 
+const MAX_PREFERENCES_BYTES = 32 * 1024;
+const ALLOWED_PREFERENCE_KEYS = new Set([
+  'preferredLanguage',
+  'eqPreset',
+  'eqGains',
+  'autoShowLyrics',
+  'volume',
+  'crossfadeDuration',
+  'moodHistory',
+  'customPlaylists'
+]);
+
+function sanitizePreferencesPatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    const err = new Error('Preferences payload must be a JSON object.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const sanitized = {};
+  for (const key of Object.keys(patch)) {
+    if (!ALLOWED_PREFERENCE_KEYS.has(key)) continue;
+    const val = patch[key];
+
+    if (key === 'preferredLanguage') {
+      if (val === null || val === '') {
+        sanitized.preferredLanguage = null;
+      } else if (typeof val === 'string') {
+        sanitized.preferredLanguage = val.trim().slice(0, 40) || null;
+      }
+    } else if (key === 'eqPreset') {
+      if (typeof val === 'string') {
+        sanitized.eqPreset = val.trim().slice(0, 32) || 'flat';
+      }
+    } else if (key === 'eqGains') {
+      if (Array.isArray(val) && val.length === 10 && val.every(n => typeof n === 'number' && Number.isFinite(n))) {
+        sanitized.eqGains = val.map(n => Math.max(-12, Math.min(12, n)));
+      }
+    } else if (key === 'autoShowLyrics') {
+      if (typeof val === 'boolean') {
+        sanitized.autoShowLyrics = val;
+      }
+    } else if (key === 'volume') {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        sanitized.volume = Math.max(0, Math.min(1, val));
+      }
+    } else if (key === 'crossfadeDuration') {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        sanitized.crossfadeDuration = Math.max(0, Math.min(12, Math.round(val)));
+      }
+    } else if (key === 'moodHistory') {
+      if (Array.isArray(val)) {
+        sanitized.moodHistory = val
+          .filter(item => typeof item === 'string' && item.trim())
+          .slice(0, 30)
+          .map(item => item.trim().slice(0, 120));
+      }
+    } else if (key === 'customPlaylists') {
+      if (Array.isArray(val)) {
+        sanitized.customPlaylists = val.slice(0, 20).filter(pl => pl && typeof pl === 'object' && !Array.isArray(pl)).map(pl => ({
+          id: typeof pl.id === 'string' ? pl.id.slice(0, 80) : '',
+          title: typeof pl.title === 'string' ? pl.title.trim().slice(0, 100) : '',
+          description: typeof pl.description === 'string' ? pl.description.trim().slice(0, 240) : '',
+          emoji: typeof pl.emoji === 'string' ? pl.emoji.slice(0, 8) : '🎵',
+          tracks: Array.isArray(pl.tracks)
+            ? pl.tracks.slice(0, 100).filter(t => t && typeof t === 'object' && typeof t.title === 'string').map(t => ({
+                title: t.title.trim().slice(0, 200),
+                artist: typeof t.artist === 'string' ? t.artist.trim().slice(0, 200) : '',
+                album: typeof t.album === 'string' ? t.album.trim().slice(0, 200) : ''
+              }))
+            : []
+        }));
+      }
+    }
+  }
+
+  return sanitized;
+}
+
 function updateUserPreferences(userId, patch) {
   const user = storeCache.users[userId];
   if (!user) return null;
-  user.preferences = {
+  const sanitizedPatch = sanitizePreferencesPatch(patch);
+  const nextPrefs = {
     ...getDefaultPreferences(),
     ...(user.preferences || {}),
-    ...(patch || {})
+    ...sanitizedPatch
   };
+  if (Buffer.byteLength(JSON.stringify(nextPrefs), 'utf8') > MAX_PREFERENCES_BYTES) {
+    const err = new Error('Preferences payload exceeds maximum allowed size.');
+    err.statusCode = 400;
+    throw err;
+  }
+  user.preferences = nextPrefs;
   saveStore(storeCache);
   return user.preferences;
 }
@@ -588,5 +731,9 @@ module.exports = {
   clearSpotifyConnection,
   toSafeUser,
   toSafeSpotify,
-  getDefaultPreferences
+  getDefaultPreferences,
+  sanitizePreferencesPatch,
+  loadStoreFromPath,
+  saveStoreToPath,
+  buildStoreTempPath
 };
