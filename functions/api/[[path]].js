@@ -250,15 +250,16 @@ export async function onRequest(context) {
   let responseBody = upstream.body;
   const upstreamContentType = (upstream.headers.get('content-type') || '').toLowerCase();
 
-  // Gracefully normalize upstream HTML rate-limit / bot-challenge pages into structured JSON errors
-  // so the frontend never crashes trying to parse "Just a moment..." HTML as JSON.
+  // Gracefully normalize upstream HTML/plain-text rate-limit or Cloudflare challenge pages
+  // into structured JSON errors so the frontend never crashes trying to parse HTML as JSON.
+  const cfMitigated = (upstream.headers.get('cf-mitigated') || '').toLowerCase();
   if (
     !upstream.ok &&
     (upstream.status === 429 || upstream.status === 503) &&
-    !upstreamContentType.includes('application/json')
+    (cfMitigated === 'challenge' || !upstreamContentType.includes('application/json'))
   ) {
     const errText = await upstream.text();
-    const isChallenge = /just a moment|cf_chl_opt|challenge-platform/i.test(errText);
+    const isChallenge = cfMitigated === 'challenge' || /just a moment|cf_chl_opt|challenge-platform/i.test(errText);
     const retryAfter = upstream.headers.get('retry-after');
     const headers = new Headers({
       'Content-Type': 'application/json; charset=utf-8',
@@ -270,9 +271,7 @@ export async function onRequest(context) {
     }
     return new Response(
       JSON.stringify({
-        error: upstream.status === 429
-          ? 'The music server is temporarily rate-limited. Please wait a moment and try again.'
-          : 'The music server is temporarily unavailable. Please try again shortly.',
+        error: 'Our music server is temporarily unavailable. Please try again shortly.',
         code: isChallenge ? 'BACKEND_CHALLENGE' : (upstream.status === 429 ? 'BACKEND_RATE_LIMITED' : 'BACKEND_UNAVAILABLE'),
         status: upstream.status,
         retryAfter: retryAfter ? Number(retryAfter) || null : null

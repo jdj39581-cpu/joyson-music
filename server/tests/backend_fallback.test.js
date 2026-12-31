@@ -268,3 +268,80 @@ test('Option B wiring & CORS safety: exact allowlist callers, auth untouched & n
   });
   assert.equal(evilRes.headers.get('access-control-allow-origin'), null);
 });
+
+test('Option B fallback: direct fallback network/CORS failure and challenge HTML preserve original proxy JSON error', async () => {
+  const { publicApiFetch } = await loadApiClient();
+
+  // 1. Direct fallback throws TypeError('Failed to fetch') -> returns preserved primary 429 JSON
+  const calls1 = [];
+  const res1 = await publicApiFetch('/api/playlist', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mood: 'kannada' })
+  }, {
+    currentOrigin: 'https://joyson-music.pages.dev',
+    fetchImpl: async (url) => {
+      calls1.push(url);
+      if (calls1.length === 1) {
+        return makeJsonResponse(
+          { error: 'Our music server is temporarily unavailable. Please try again shortly.', code: 'BACKEND_CHALLENGE', status: 429, retryAfter: null },
+          429
+        );
+      }
+      throw new TypeError('Failed to fetch');
+    }
+  });
+  assert.equal(calls1.length, 2);
+  assert.equal(res1.status, 429);
+  assert.deepEqual(await res1.json(), {
+    error: 'Our music server is temporarily unavailable. Please try again shortly.',
+    code: 'BACKEND_CHALLENGE',
+    status: 429,
+    retryAfter: null
+  });
+
+  // 2. Direct fallback returns non-JSON 429 cf-mitigated challenge HTML -> preserves primary structured JSON
+  const calls2 = [];
+  const res2 = await publicApiFetch('/api/health', {}, {
+    currentOrigin: 'https://joyson-music.pages.dev',
+    fetchImpl: async (url) => {
+      calls2.push(url);
+      if (calls2.length === 1) {
+        return makeJsonResponse(
+          { error: 'Our music server is temporarily unavailable. Please try again shortly.', code: 'BACKEND_CHALLENGE', status: 429, retryAfter: null },
+          429
+        );
+      }
+      return new Response('<!DOCTYPE html><title>Just a moment...</title>', {
+        status: 429,
+        headers: { 'Content-Type': 'text/html; charset=UTF-8', 'cf-mitigated': 'challenge' }
+      });
+    }
+  });
+  assert.equal(calls2.length, 2);
+  assert.equal(res2.status, 429);
+  assert.equal((await res2.json()).code, 'BACKEND_CHALLENGE');
+
+  // 3. Direct fallback aborted by caller -> preserves real AbortError
+  const controller = new AbortController();
+  await assert.rejects(
+    publicApiFetch('/api/health', { signal: controller.signal }, {
+      currentOrigin: 'https://joyson-music.pages.dev',
+      fetchImpl: async (url) => {
+        if (url === '/api/health') {
+          return makeJsonResponse({ code: 'BACKEND_CHALLENGE', status: 429 }, 429);
+        }
+        controller.abort();
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+    }),
+    (err) => err && err.name === 'AbortError'
+  );
+
+  // 4. App.jsx does not blame user internet connection for server errors
+  const appSrc = fs.readFileSync(path.join(PROJECT_DIR, 'client/src/App.jsx'), 'utf8');
+  assert.ok(!appSrc.includes('Check your connection and retry.'));
+  assert.ok(appSrc.includes('Our music server is temporarily unavailable. Please try again shortly.'));
+});

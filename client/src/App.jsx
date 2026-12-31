@@ -269,15 +269,15 @@ export default function App() {
         const errBody = await res.json().catch(() => ({}));
         setServerStatusError(
           errBody?.code === "BACKEND_CHALLENGE"
-            ? "Both primary and backup routes to the music server are temporarily limited. Cached songs and your saved library still work."
-            : "The music server is temporarily rate-limited. Cached songs and your saved library still work."
+            ? "Our music server is temporarily unavailable. Please try again shortly. Cached songs, My Music, and your saved library still work."
+            : (errBody?.error || "Our music server is temporarily unavailable. Please try again shortly.")
         );
       } else {
-        setServerStatusError("The music server is temporarily unavailable. Saved playlists are still ready.");
+        setServerStatusError("Our music server is temporarily unavailable. Please try again shortly. Saved playlists and My Music are still ready.");
       }
     } catch (err) {
       if (err?.name !== "AbortError") {
-        setServerStatusError("Could not reach the music server right now. Check your connection and retry.");
+        setServerStatusError("Our music server is temporarily unavailable. Please try again shortly.");
       }
     } finally {
       settled = true;
@@ -604,7 +604,9 @@ export default function App() {
         saveToHistory(mood);
       }
     } catch (e) {
-      setError(e.message || "Could not generate playlist. Please try again.");
+      const msg = String(e?.message || "");
+      const isNetworkFailure = !msg || /failed to fetch|networkerror|load failed/i.test(msg);
+      setError(isNetworkFailure ? "Our music server is temporarily unavailable. Please try again shortly." : msg);
     } finally {
       setLoading(false);
     }

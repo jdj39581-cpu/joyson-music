@@ -114,6 +114,25 @@ export async function publicApiFetch(input, options = {}, deps = {}) {
     delete fallbackOptions.headers;
   }
 
-  // Single direct fallback attempt — never loop or retry again
-  return fetchFn(directUrl, fallbackOptions);
+  // Single direct fallback attempt — never loop or retry again.
+  // If the direct fallback fails (e.g. CORS-blocked 429 challenge throwing "Failed to fetch")
+  // or returns a non-JSON 429/503 challenge page, preserve the structured proxy error response.
+  try {
+    const fallbackResponse = await fetchFn(directUrl, fallbackOptions);
+    const fbContentType = (fallbackResponse?.headers?.get?.('content-type') || '').toLowerCase();
+    const fbMitigated = (fallbackResponse?.headers?.get?.('cf-mitigated') || '').toLowerCase();
+    if (
+      !fallbackResponse.ok &&
+      (fallbackResponse.status === 429 || fallbackResponse.status === 503) &&
+      (fbMitigated === 'challenge' || !fbContentType.includes('application/json'))
+    ) {
+      return primaryResponse;
+    }
+    return fallbackResponse;
+  } catch (err) {
+    if (options?.signal?.aborted || err?.name === 'AbortError') {
+      throw err;
+    }
+    return primaryResponse;
+  }
 }

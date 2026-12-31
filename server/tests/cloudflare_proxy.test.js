@@ -596,7 +596,7 @@ test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, i
   const chalBody = await chalRes.json();
   assert.equal(chalBody.code, 'BACKEND_CHALLENGE');
   assert.equal(chalBody.retryAfter, 15);
-  assert.ok(chalBody.error.toLowerCase().includes('rate-limited'));
+  assert.equal(chalBody.error, 'Our music server is temporarily unavailable. Please try again shortly.');
 
   global.fetch = async () => new Response('Too Many Requests', {
     status: 429,
@@ -611,4 +611,41 @@ test('Stage 2 Cloudflare Workers KV shared YouTube cache: hit, miss, populate, i
   assert.equal(plain429Res.status, 429);
   const plain429Body = await plain429Res.json();
   assert.equal(plain429Body.code, 'BACKEND_RATE_LIMITED');
+  assert.equal(plain429Body.error, 'Our music server is temporarily unavailable. Please try again shortly.');
+
+  // 8. cf-mitigated: challenge header reliably triggers BACKEND_CHALLENGE even for non-matching body or JSON content-type
+  global.fetch = async () => new Response('Blocked by edge', {
+    status: 429,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'cf-mitigated': 'challenge'
+    }
+  });
+  const cfHeaderRes = await onRequest(
+    createContext(
+      new Request('https://joyson-music.pages.dev/api/playlist', { method: 'POST', body: JSON.stringify({ mood: 'hi' }) }),
+      { PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(cfHeaderRes.status, 429);
+  const cfHeaderBody = await cfHeaderRes.json();
+  assert.equal(cfHeaderBody.code, 'BACKEND_CHALLENGE');
+  assert.equal(cfHeaderBody.error, 'Our music server is temporarily unavailable. Please try again shortly.');
+
+  global.fetch = async () => new Response(JSON.stringify({ msg: 'edge' }), {
+    status: 503,
+    headers: {
+      'Content-Type': 'application/json',
+      'cf-mitigated': 'challenge'
+    }
+  });
+  const cfJsonRes = await onRequest(
+    createContext(
+      new Request('https://joyson-music.pages.dev/api/health'),
+      { PROXY_SECRET: 's' }
+    )
+  );
+  assert.equal(cfJsonRes.status, 503);
+  const cfJsonBody = await cfJsonRes.json();
+  assert.equal(cfJsonBody.code, 'BACKEND_CHALLENGE');
 });
