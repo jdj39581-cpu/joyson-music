@@ -2274,10 +2274,13 @@ async function getCandidateVideoIds(title, artist = '') {
     const verifiedIds = Array.isArray(verification) ? verification : (verification.verifiedIds || []);
     const verifyRejectedCount = Array.isArray(verification) ? Math.max(0, rawIds.length - verifiedIds.length) : (verification.rejectedCount || 0);
     const totalRejected = preRejectedCount + verifyRejectedCount;
-    const savedIds = verifiedIds.length > 0 ? saveCachedVideoIds(cleanTitle, cleanArtist, verifiedIds) : [];
+    const isUnverifiedFallback = Boolean(verification && verification.skippedVerification);
+    const savedIds = (verifiedIds.length > 0 && !isUnverifiedFallback)
+      ? saveCachedVideoIds(cleanTitle, cleanArtist, verifiedIds)
+      : verifiedIds;
 
     const validationResult = savedIds.length > 0
-      ? (verification.skippedVerification ? 'unverified_api_fallback' : 'verified')
+      ? (isUnverifiedFallback ? 'unverified_api_fallback' : 'verified')
       : (searchItems.length > 0 ? 'all_rejected_unembeddable_or_short' : 'no_results');
 
     return {

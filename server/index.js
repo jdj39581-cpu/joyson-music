@@ -125,20 +125,29 @@ app.use(cors({
 }));
 app.use(bodyParser.json({ limit: '2mb' }));
 
-// Lightweight sliding-window rate limiter protecting Auth & Spotify API routes
-function createRateLimiter({ windowMs = 60 * 1000, max = 90, skipPaths = [] }) {
+// Lightweight sliding-window rate limiter with per-entry TTL pruning (never wipes active IPs globally)
+function createRateLimiter({ windowMs = 60 * 1000, max = 90, skipPaths = [], maxEntries = 2000, bypassInTest = true }) {
   const hits = new Map();
   return (req, res, next) => {
-    if (process.env.NODE_ENV === 'test' || skipPaths.includes(req.path)) return next();
+    if ((bypassInTest && process.env.NODE_ENV === 'test') || skipPaths.includes(req.path)) return next();
     const now = Date.now();
-    if (hits.size > 2000) hits.clear();
     const key = getClientIp(req);
-    const entry = hits.get(key) || { count: 0, resetAt: now + windowMs };
-    if (now > entry.resetAt) {
-      entry.count = 0;
-      entry.resetAt = now + windowMs;
+    if (!hits.has(key) && hits.size >= maxEntries) {
+      for (const [k, v] of hits.entries()) {
+        if (now > v.resetAt) hits.delete(k);
+      }
+      while (hits.size >= maxEntries) {
+        const oldestKey = hits.keys().next().value;
+        if (oldestKey === undefined) break;
+        hits.delete(oldestKey);
+      }
+    }
+    let entry = hits.get(key);
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 0, resetAt: now + windowMs };
     }
     entry.count++;
+    hits.delete(key);
     hits.set(key, entry);
     if (entry.count > max) {
       const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
@@ -155,6 +164,10 @@ function createRateLimiter({ windowMs = 60 * 1000, max = 90, skipPaths = [] }) {
 
 app.use('/api/auth', createRateLimiter({ windowMs: 60 * 1000, max: 50, skipPaths: ['/me'] }));
 app.use('/api/spotify', createRateLimiter({ windowMs: 60 * 1000, max: 120 }));
+app.use('/api/search', createRateLimiter({ windowMs: 60 * 1000, max: 90 }));
+app.use('/api/playlist', createRateLimiter({ windowMs: 60 * 1000, max: 60 }));
+app.use('/api/more-tracks', createRateLimiter({ windowMs: 60 * 1000, max: 60 }));
+app.use('/api/track-audio', createRateLimiter({ windowMs: 60 * 1000, max: 120 }));
 
 // Static assets & React dist serving
 const distPath = path.join(__dirname, '../client/dist');
@@ -607,7 +620,7 @@ app.post('/api/auth/google/link', (req, res) => {
 // REAL-TIME SYNCHRONIZED LYRICS (LRCLIB - Authentic LRC Timestamps, Zero Fake AI)
 // ============================================================================
 
-app.use('/api/lyrics', createRateLimiter({ windowMs: 60 * 1000, max: 120, skipPaths: ['/'] }));
+app.use('/api/lyrics', createRateLimiter({ windowMs: 60 * 1000, max: 120 }));
 
 // Bounded, strictly sanitized lyrics-accuracy report log (gitignored under server/data/)
 const LYRICS_REPORTS_PATH = path.join(__dirname, 'data', 'lyrics_reports.jsonl');
@@ -1072,7 +1085,8 @@ app._securityHelpers = {
   getClientIp,
   resolveGoogleRedirectUri,
   resolveAllowedReturnUrl,
-  pendingGoogleLinks
+  pendingGoogleLinks,
+  createRateLimiter
 };
 
 module.exports = app;

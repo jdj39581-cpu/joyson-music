@@ -7,14 +7,59 @@
 export const FIXED_BACKEND_ORIGIN = 'https://joyson-music.onrender.com';
 const YT_KV_PREFIX = 'yt:v1:';
 const YT_KV_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const YT_KV_MAX_KEY_BYTES = 480; // Safely below Cloudflare KV's 512-byte UTF-8 key limit
+const UPSTREAM_TIMEOUT_MS = 25000;
 const YT_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
-const VERSION_TAG_RE = /\b(remix|live|acoustic|lofi|lo-fi|slowed|reverb|unplugged|instrumental|karaoke|cover|mashup)\b/gi;
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+// Exact canonical parity with server/lyricsService.js VERSION_TAG_PATTERNS
+const VERSION_TAG_PATTERNS = [
+  ['live', /\blive\b|\bin concert\b/i],
+  ['remix', /\bremix\b|\bflip\b|\bbootleg\b|\bclub mix\b|\bdj mix\b/i],
+  ['acoustic', /\bacoustic\b|\bunplugged\b/i],
+  ['instrumental', /\binstrumental\b|\bkaraoke\b|\bminus one\b/i],
+  ['cover', /\bcover\b|\btribute\b/i],
+  ['slowed', /\bslowed\b|\breverb\b/i],
+  ['sped_up', /\bsped up\b|\bnightcore\b/i],
+  ['lofi', /\blo[\s-]?fi\b/i],
+  ['demo', /\bdemo\b/i],
+  ['mashup', /\bmashup\b/i],
+  ['reprise', /\breprise\b/i],
+  ['extended', /\bextended\b|\bclub edit\b/i],
+  ['dub', /\bdub\b/i],
+  ['sad_version', /\bsad version\b|\bsad reprise\b/i],
+  ['female_version', /\bfemale version\b/i],
+  ['male_version', /\bmale version\b/i]
+];
+
+const utf8Encoder = new TextEncoder();
+
+export function truncateUtf8Bytes(str, maxBytes = YT_KV_MAX_KEY_BYTES) {
+  const input = String(str || '');
+  if (utf8Encoder.encode(input).byteLength <= maxBytes) return input;
+  let out = '';
+  let usedBytes = 0;
+  for (const ch of input) {
+    const chBytes = utf8Encoder.encode(ch).byteLength;
+    if (usedBytes + chBytes > maxBytes) break;
+    out += ch;
+    usedBytes += chBytes;
+  }
+  return out;
+}
+
+export function extractKvVersionTags(title) {
+  const s = String(title || '');
+  const tags = [];
+  for (const [label, regex] of VERSION_TAG_PATTERNS) {
+    if (regex.test(s)) tags.push(label);
+  }
+  return tags.sort().join(',');
+}
 
 export function buildYtKvKey(title, artist = '') {
   const rawTitle = String(title || '').toLowerCase();
-  const versionTags = [...new Set((rawTitle.match(VERSION_TAG_RE) || []).map(t => t.replace(/-/g, '')))]
-    .sort()
-    .join(',');
+  const versionTags = extractKvVersionTags(title);
 
   const cleanedTitle = rawTitle
     .replace(/\(from\s+["']?[^)"']+["']?\)/gi, ' ')
@@ -34,7 +79,7 @@ export function buildYtKvKey(title, artist = '') {
     .trim();
 
   const key = `${YT_KV_PREFIX}${cleanedTitle}|${primaryArtist}|${versionTags}`;
-  return key.slice(0, 480);
+  return truncateUtf8Bytes(key, YT_KV_MAX_KEY_BYTES);
 }
 
 function getValidVideoIds(list) {
@@ -245,65 +290,81 @@ export async function onRequest(context) {
 
   const hasBody = method !== 'GET' && method !== 'HEAD';
 
+  const upstreamAbort = new AbortController();
+  const upstreamTimeoutMs = typeof env?.__TEST_UPSTREAM_TIMEOUT_MS === 'number'
+    ? env.__TEST_UPSTREAM_TIMEOUT_MS
+    : UPSTREAM_TIMEOUT_MS;
+  const timeoutId = setTimeout(() => upstreamAbort.abort(), upstreamTimeoutMs);
+
   let upstream;
   try {
     upstream = await fetch(targetUrl.toString(), {
       method,
       headers: outgoingHeaders,
       body: hasBody ? request.body : undefined,
-      redirect: 'manual'
+      redirect: 'manual',
+      signal: upstreamAbort.signal
     });
   } catch (err) {
+    const isTimeout = err?.name === 'AbortError';
     return new Response(
       JSON.stringify({
-        error: 'The music server is temporarily unreachable or waking up. Please try again shortly.',
-        code: 'BACKEND_UNAVAILABLE'
+        error: isTimeout
+          ? 'The music server took too long to respond. Please try again shortly.'
+          : 'The music server is temporarily unreachable or waking up. Please try again shortly.',
+        code: isTimeout ? 'BACKEND_TIMEOUT' : 'BACKEND_UNAVAILABLE'
       }),
       {
-        status: 502,
+        status: isTimeout ? 504 : 502,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store'
         }
       }
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   // 2. Single-read KV population for GET /api/candidate-videos (avoids Workers clone()/tee() + waitUntil() race)
-  let responseBody = upstream.body;
+  const isNullBodyStatus = NULL_BODY_STATUSES.has(upstream.status);
+  let responseBody = isNullBodyStatus ? null : upstream.body;
   const upstreamContentType = (upstream.headers.get('content-type') || '').toLowerCase();
 
-  // Gracefully normalize upstream HTML/plain-text rate-limit or Cloudflare challenge pages
+  // Gracefully normalize upstream HTML/plain-text rate-limit or Cloudflare challenge pages (403/429/503)
   // into structured JSON errors so the frontend never crashes trying to parse HTML as JSON.
   const cfMitigated = (upstream.headers.get('cf-mitigated') || '').toLowerCase();
   if (
     !upstream.ok &&
-    (upstream.status === 429 || upstream.status === 503) &&
+    (upstream.status === 403 || upstream.status === 429 || upstream.status === 503) &&
     (cfMitigated === 'challenge' || !upstreamContentType.includes('application/json'))
   ) {
     const errText = await upstream.text();
     const isChallenge = cfMitigated === 'challenge' || /just a moment|cf_chl_opt|challenge-platform/i.test(errText);
-    const retryAfter = upstream.headers.get('retry-after');
-    const headers = new Headers({
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store'
-    });
-    if (retryAfter) headers.set('Retry-After', retryAfter);
-    if (isCandidateLookup) {
-      headers.set('X-AuraBeat-Cache', kvCacheHeader);
+    if (upstream.status !== 403 || isChallenge) {
+      const retryAfter = upstream.headers.get('retry-after');
+      const headers = new Headers({
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store'
+      });
+      if (retryAfter) headers.set('Retry-After', retryAfter);
+      if (isCandidateLookup) {
+        headers.set('X-AuraBeat-Cache', kvCacheHeader);
+      }
+      return new Response(
+        JSON.stringify({
+          error: 'Our music server is temporarily unavailable. Please try again shortly.',
+          code: isChallenge ? 'BACKEND_CHALLENGE' : (upstream.status === 429 ? 'BACKEND_RATE_LIMITED' : 'BACKEND_UNAVAILABLE'),
+          status: upstream.status,
+          retryAfter: retryAfter ? Number(retryAfter) || null : null
+        }),
+        { status: upstream.status, headers }
+      );
     }
-    return new Response(
-      JSON.stringify({
-        error: 'Our music server is temporarily unavailable. Please try again shortly.',
-        code: isChallenge ? 'BACKEND_CHALLENGE' : (upstream.status === 429 ? 'BACKEND_RATE_LIMITED' : 'BACKEND_UNAVAILABLE'),
-        status: upstream.status,
-        retryAfter: retryAfter ? Number(retryAfter) || null : null
-      }),
-      { status: upstream.status, headers }
-    );
+    responseBody = errText;
   }
 
-  if (isCandidateLookup) {
+  if (isCandidateLookup && !isNullBodyStatus) {
     const rawText = await upstream.text();
     responseBody = rawText;
 
@@ -311,7 +372,8 @@ export async function onRequest(context) {
       if (upstreamContentType.includes('application/json')) {
         try {
           const data = JSON.parse(rawText);
-          if (data && data.available && !data.quotaExceeded) {
+          // Never cache unverified YouTube fallback IDs for 30 days in shared KV
+          if (data && data.available && !data.quotaExceeded && data.validationResult !== 'unverified_api_fallback') {
             const videoIds = getValidVideoIds(data.videoIds);
             if (videoIds.length > 0 && typeof kv.put === 'function') {
               await kv.put(
