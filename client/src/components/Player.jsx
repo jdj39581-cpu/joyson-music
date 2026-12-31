@@ -183,58 +183,6 @@ function shuffleArray(array) {
   return arr;
 }
 
-// Web Audio API Continuous Background Audio Engine
-// Guarantees phone lock-screen and minimized laptop background playback without throttling
-class BackgroundAudioKeepAlive {
-  constructor() {
-    this.ctx = null;
-    this.osc = null;
-    this.gain = null;
-  }
-
-  init() {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AudioCtx();
-    }
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume();
-    }
-  }
-
-  start() {
-    try {
-      this.init();
-      if (!this.osc && this.ctx) {
-        // Continuous subsonic frequency (15Hz) at minimal volume (0.0001)
-        // Signals to browser & OS that the tab is actively streaming audio,
-        // preventing the browser from ever suspending or killing the process when minimized or screen is locked
-        const osc = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        osc.frequency.value = 15;
-        gain.gain.value = 0.0001;
-        osc.connect(gain);
-        gain.connect(this.ctx.destination);
-        osc.start();
-        this.osc = osc;
-        this.gain = gain;
-      }
-    } catch (e) {}
-  }
-
-  stop() {
-    if (this.osc) {
-      try {
-        this.osc.stop();
-        this.osc.disconnect();
-      } catch (e) {}
-      this.osc = null;
-    }
-  }
-}
-
-const backgroundAudioKeepAlive = new BackgroundAudioKeepAlive();
-
 // Web Audio API Ambient Sound Synthesizer
 class AmbientSoundGenerator {
   constructor() {
@@ -895,6 +843,12 @@ export default function Player({
   const activeEngineRef = useRef(activePlaybackEngine);
   activeEngineRef.current = activePlaybackEngine;
   const handleNextTrackRef = useRef(null);
+  const handlePrevTrackRef = useRef(null);
+  const handleSeekToTimeRef = useRef(null);
+  const handleSkipSecondsRef = useRef(null);
+  const resumePlaybackRef = useRef(null);
+  const pausePlaybackRef = useRef(null);
+  const lastMediaPositionPushRef = useRef(0);
   const playHtml5AudioRef = useRef(null);
   const showToastRef = useRef(null);
   const currentYtVideoIdRef = useRef(null);
@@ -941,35 +895,64 @@ export default function Player({
   const toggleWakeLock = async () => {
     if (wakeLockActive) {
       await releaseWakeLock();
-      showToast("Phone Screen Sleep: Default System Settings");
+      showToast("Screen Awake: OFF (default system sleep).");
     } else {
       await requestWakeLock();
-      showToast("📱 Phone Screen Awake: ON! Keeps music playing continuously");
+      showToast("Screen Awake: ON — keeps screen on while JOYSON VIBES is open.");
     }
   };
 
-  // Persistent Background Playback & WakeLock Engine
+  // Sync actual playback state & Wake Lock cleanly when returning from screen-lock or another app
   useEffect(() => {
     const handleVisibilityChange = async () => {
-      if (document.visibilityState === 'hidden') {
-        if (isPlaying) {
-          backgroundAudioKeepAlive.start();
+      if (document.visibilityState !== 'visible') return;
+
+      try {
+        if (activeEngineRef.current === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.getPlayerState === 'function') {
+          const ytState = ytPlayerRef.current.getPlayerState();
+          const ytTime = ytPlayerRef.current.getCurrentTime();
+          const ytDur = ytPlayerRef.current.getDuration();
+          const actuallyPlaying = ytState === 1;
+          setIsPlaying(actuallyPlaying);
+          if (typeof ytTime === 'number' && !isNaN(ytTime) && ytTime >= 0) {
+            lastReportedTimeRef.current = ytTime;
+            setCurrentTime(ytTime);
+          }
+          if (typeof ytDur === 'number' && ytDur > 10) {
+            lastReportedDurationRef.current = ytDur;
+            setDuration(ytDur);
+          }
           if ('mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'playing';
+            navigator.mediaSession.playbackState = actuallyPlaying ? 'playing' : 'paused';
+          }
+          if (actuallyPlaying && wakeLockActive) {
+            await requestWakeLock();
+          }
+          return;
+        }
+
+        if (activeEngineRef.current === 'audio' && audioRef.current) {
+          const actuallyPlaying = !audioRef.current.paused && !audioRef.current.ended;
+          setIsPlaying(actuallyPlaying);
+          if (typeof audioRef.current.currentTime === 'number' && !isNaN(audioRef.current.currentTime)) {
+            lastReportedTimeRef.current = audioRef.current.currentTime;
+            setCurrentTime(audioRef.current.currentTime);
+          }
+          if ('mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = actuallyPlaying ? 'playing' : 'paused';
+          }
+          if (actuallyPlaying && wakeLockActive) {
+            await requestWakeLock();
           }
         }
-      } else if (document.visibilityState === 'visible') {
-        if (isPlaying && wakeLockActive) {
-          await requestWakeLock();
-        }
-      }
+      } catch (e) {}
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       releaseWakeLock();
     };
-  }, [isPlaying, wakeLockActive]);
+  }, [wakeLockActive]);
 
   // Load YouTube IFrame API for fallback Full-Length Audio Playback
   useEffect(() => {
@@ -1089,7 +1072,6 @@ export default function Player({
                   if (playbackSpeedRef.current !== 1.0 && typeof e.target.setPlaybackRate === 'function') {
                     e.target.setPlaybackRate(playbackSpeedRef.current);
                   }
-                  backgroundAudioKeepAlive.start();
                 } catch (err) {
                   if (pending.playReqId === activePlayRequestIdRef.current && playHtml5AudioRef.current) {
                     updateDiagnostics({ fallbackReason: 'YouTube loadVideoById threw an exception' });
@@ -1168,7 +1150,6 @@ export default function Player({
                 playHtml5AudioRef.current(fallbackTrack, reason, reqId);
               } else {
                 setIsPlaying(false);
-                backgroundAudioKeepAlive.stop();
                 if (showToastRef.current) {
                   showToastRef.current("YouTube playback failed and no audio preview is available.");
                 }
@@ -1381,35 +1362,75 @@ export default function Player({
 
   const activeTrack = currentTrack || displayedList[0] || tracks[0] || null;
 
-  // MediaSession Lock-Screen Controls & Background Audio Registration
+  // MediaSession Metadata & Fresh Ref-Backed Lock-Screen Controls
   useEffect(() => {
-    if ('mediaSession' in navigator && activeTrack) {
-      try {
-        navigator.mediaSession.metadata = new window.MediaMetadata({
-          title: activeTrack.title,
-          artist: activeTrack.artist,
-          album: vibeTitle || "AuraBeat Spotify",
-          artwork: [
-            { src: activeTrack.artworkUrl || "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=512", sizes: "512x512", type: "image/jpeg" },
-            { src: activeTrack.artworkUrl || "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=256", sizes: "256x256", type: "image/jpeg" },
-            { src: activeTrack.artworkUrl || "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=128", sizes: "128x128", type: "image/jpeg" },
+    if (!('mediaSession' in navigator) || !activeTrack) return;
+    try {
+      const hasArtwork = Boolean(activeTrack.artworkUrl);
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const artworkList = hasArtwork
+        ? [
+            { src: activeTrack.artworkUrl, sizes: "512x512", type: "image/jpeg" },
+            { src: activeTrack.artworkUrl, sizes: "256x256", type: "image/jpeg" }
           ]
-        });
+        : [
+            { src: `${origin}/icon-512.png`, sizes: "512x512", type: "image/png" },
+            { src: `${origin}/icon-192.png`, sizes: "192x192", type: "image/png" }
+          ];
 
-        navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
+      navigator.mediaSession.metadata = new window.MediaMetadata({
+        title: activeTrack.title,
+        artist: activeTrack.artist || "Unknown Artist",
+        album: vibeTitle || "JOYSON VIBES",
+        artwork: artworkList
+      });
+      navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
+    } catch (e) {}
+  }, [activeTrack?.title, activeTrack?.artist, activeTrack?.artworkUrl, isPlaying, vibeTitle]);
 
-        navigator.mediaSession.setActionHandler("play", () => togglePlay());
-        navigator.mediaSession.setActionHandler("pause", () => togglePlay());
-        navigator.mediaSession.setActionHandler("previoustrack", () => handlePrevTrack());
-        navigator.mediaSession.setActionHandler("nexttrack", () => handleNextTrack());
-        navigator.mediaSession.setActionHandler("seekto", (details) => {
-          if (details.seekTime != null) handleSeekToTime(details.seekTime);
-        });
-        navigator.mediaSession.setActionHandler("seekforward", () => handleSkipSeconds(10));
-        navigator.mediaSession.setActionHandler("seekbackward", () => handleSkipSeconds(-10));
+  // Register MediaSession action handlers once via always-fresh refs (prevents stale closures & play/pause flip bugs)
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    const safeSet = (action, handler) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
       } catch (e) {}
-    }
-  }, [activeTrack?.title, activeTrack?.artist, isPlaying, vibeTitle]);
+    };
+    safeSet("play", () => resumePlaybackRef.current?.());
+    safeSet("pause", () => pausePlaybackRef.current?.());
+    safeSet("previoustrack", () => handlePrevTrackRef.current?.());
+    safeSet("nexttrack", () => handleNextTrackRef.current?.());
+    safeSet("seekto", (details) => {
+      if (details && typeof details.seekTime === "number" && Number.isFinite(details.seekTime)) {
+        handleSeekToTimeRef.current?.(details.seekTime);
+      }
+    });
+    safeSet("seekforward", (details) => handleSkipSecondsRef.current?.(details?.seekOffset || 10));
+    safeSet("seekbackward", (details) => handleSkipSecondsRef.current?.(-(details?.seekOffset || 10)));
+
+    return () => {
+      for (const action of ["play", "pause", "previoustrack", "nexttrack", "seekto", "seekforward", "seekbackward"]) {
+        safeSet(action, null);
+      }
+    };
+  }, []);
+
+  // Throttled MediaSession position state for accurate lock-screen seek bars
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (!activeTrack || !duration || duration <= 0 || !Number.isFinite(duration)) return;
+    const now = Date.now();
+    if (isPlaying && now - lastMediaPositionPushRef.current < 1000) return;
+    lastMediaPositionPushRef.current = now;
+    try {
+      const safePos = Math.max(0, Math.min(duration, Number.isFinite(currentTime) ? currentTime : 0));
+      navigator.mediaSession.setPositionState({
+        duration,
+        playbackRate: Number.isFinite(playbackSpeed) && playbackSpeed > 0 ? playbackSpeed : 1,
+        position: safePos
+      });
+    } catch (e) {}
+  }, [activeTrack?.title, currentTime, duration, playbackSpeed, isPlaying, seekRevision]);
 
   // Save liked songs to localStorage
   const toggleLike = (track) => {
@@ -1727,7 +1748,6 @@ export default function Player({
     if (track.unavailable || track.isLocal) {
       setIsPlaying(false);
       setDuration(null);
-      backgroundAudioKeepAlive.stop();
       setActivePlaybackEngine('unavailable');
       setPlaybackStatusMessage(`"${track.title}" is local or unavailable for streaming.`);
       setPlaybackDiagnostics({
@@ -1879,7 +1899,6 @@ export default function Player({
           if (playbackSpeed !== 1.0 && typeof ytPlayerRef.current.setPlaybackRate === 'function') {
             ytPlayerRef.current.setPlaybackRate(playbackSpeed);
           }
-          backgroundAudioKeepAlive.start();
           if (!wakeLockSentinelRef.current && 'wakeLock' in navigator) {
             requestWakeLock();
           }
@@ -1893,7 +1912,6 @@ export default function Player({
               validationResult: 'sync_throw_rotating',
               fallbackReason: null
             });
-            backgroundAudioKeepAlive.start();
             return;
           }
           ytUnavailableMsg = "YouTube player failed to load available videos. Trying iTunes preview audio...";
@@ -2002,7 +2020,6 @@ export default function Player({
       ytPlayerRef.current.loadVideoById(videoId);
       ytPlayerRef.current.playVideo();
       setManualYoutubeUrl("");
-      backgroundAudioKeepAlive.start();
       showToast("Playing full video via official YouTube Player.");
     } catch (err) {
       showToast("Could not load that YouTube video in the embedded player.");
@@ -2015,7 +2032,6 @@ export default function Player({
       setActivePlaybackEngine('unavailable');
       setIsPlaying(false);
       setDuration(null);
-      backgroundAudioKeepAlive.stop();
       return;
     }
 
@@ -2062,7 +2078,6 @@ export default function Player({
         });
         const previewNote = "Preview only — 15/30 seconds (iTunes). Use 'Open full song on YouTube' or paste a YouTube URL for full playback.";
         setPlaybackStatusMessage(fallbackReason ? `${fallbackReason} ${previewNote}` : previewNote);
-        backgroundAudioKeepAlive.start();
         if (!wakeLockSentinelRef.current && 'wakeLock' in navigator) {
           requestWakeLock();
         }
@@ -2072,7 +2087,6 @@ export default function Player({
         setIsPlaying(false);
         setCurrentTime(0);
         setDuration(null);
-        backgroundAudioKeepAlive.stop();
         const msg = `Could not play preview for "${track.title}". Open full song on YouTube or paste a YouTube URL.`;
         updateDiagnostics({
           selectedSource: 'unavailable',
@@ -2087,7 +2101,6 @@ export default function Player({
       setIsPlaying(false);
       setCurrentTime(0);
       setDuration(null);
-      backgroundAudioKeepAlive.stop();
       const msg = fallbackReason
         ? `${fallbackReason} No preview audio was found for "${track.title}".`
         : `Playback unavailable for "${track.title}". Open full song on YouTube or paste a YouTube URL.`;
@@ -2102,32 +2115,50 @@ export default function Player({
   };
   playHtml5AudioRef.current = playHtml5Audio;
 
-  const togglePlay = async () => {
-    if (isPlaying) {
-      if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
-        try { ytPlayerRef.current.pauseVideo(); } catch (e) {}
-      }
-      if (audioRef.current) audioRef.current.pause();
-      backgroundAudioKeepAlive.stop();
-      setIsPlaying(false);
-    } else {
-      backgroundAudioKeepAlive.start();
-      if (autoShowLyrics) setShowLyrics(true);
-
-      if (activePlaybackEngine === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
-        try {
-          ytPlayerRef.current.playVideo();
-          setIsPlaying(true);
-        } catch (e) {
-          playTrack(activeTrack);
-        }
-      } else if (activePlaybackEngine === 'audio' && audioRef.current && audioRef.current.src) {
-        audioRef.current.play().then(() => setIsPlaying(true)).catch(() => playTrack(activeTrack));
-      } else {
-        playTrack(activeTrack);
-      }
+  const pausePlayback = () => {
+    if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
+      try { ytPlayerRef.current.pauseVideo(); } catch (e) {}
+    }
+    if (audioRef.current) audioRef.current.pause();
+    setIsPlaying(false);
+    if ('mediaSession' in navigator) {
+      try { navigator.mediaSession.playbackState = 'paused'; } catch (e) {}
     }
   };
+
+  const resumePlayback = () => {
+    if (autoShowLyrics) setShowLyrics(true);
+    if (activePlaybackEngine === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
+      try {
+        ytPlayerRef.current.playVideo();
+        setIsPlaying(true);
+        if ('mediaSession' in navigator) {
+          try { navigator.mediaSession.playbackState = 'playing'; } catch (e) {}
+        }
+      } catch (e) {
+        playTrack(activeTrack);
+      }
+    } else if (activePlaybackEngine === 'audio' && audioRef.current && audioRef.current.src) {
+      audioRef.current.play().then(() => {
+        setIsPlaying(true);
+        if ('mediaSession' in navigator) {
+          try { navigator.mediaSession.playbackState = 'playing'; } catch (e) {}
+        }
+      }).catch(() => playTrack(activeTrack));
+    } else {
+      playTrack(activeTrack);
+    }
+  };
+
+  const togglePlay = async () => {
+    if (isPlaying) {
+      pausePlayback();
+    } else {
+      resumePlayback();
+    }
+  };
+  resumePlaybackRef.current = resumePlayback;
+  pausePlaybackRef.current = pausePlayback;
 
   const showToast = (msg) => {
     setToastMsg(msg);
@@ -2354,6 +2385,9 @@ export default function Player({
     const target = Math.max(0, Math.min(duration - 1, currentTime + delta));
     handleSeekToTime(target);
   };
+  handlePrevTrackRef.current = handlePrevTrack;
+  handleSeekToTimeRef.current = handleSeekToTime;
+  handleSkipSecondsRef.current = handleSkipSeconds;
 
   const handleSpeedCycle = () => {
     const currentIndex = SPEED_OPTIONS.findIndex(s => s.val === playbackSpeed);
@@ -2523,6 +2557,11 @@ export default function Player({
             <p className="text-xs text-slate-400 truncate">
               {activeTrack?.artist || "AuraBeat Player"}
             </p>
+            {activePlaybackEngine === "youtube" && (
+              <p className="md:hidden mt-1.5 text-[11px] leading-snug text-slate-400">
+                Embedded YouTube pauses when the screen locks or you switch apps. Use <span className="text-cyan-300 font-semibold">Awake</span> to keep the screen on while listening.
+              </p>
+            )}
             {playbackStatusMessage && !(activePlaybackEngine === "youtube" && /quota/i.test(playbackStatusMessage)) && (
               <div className="mt-2 p-2 rounded-lg bg-amber-950/50 border border-amber-500/30 text-[11px] text-amber-100 flex items-start gap-2">
                 <AlertCircle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
@@ -2646,7 +2685,6 @@ export default function Player({
           const failedTrack = currentTrackRef.current;
           setIsPlaying(false);
           setCurrentTime(0);
-          backgroundAudioKeepAlive.stop();
           const msg = `Audio preview could not be loaded for "${failedTrack?.title || "this track"}".`;
           setPlaybackStatusMessage(msg);
           if (showToastRef.current) showToastRef.current(msg);
@@ -2926,7 +2964,7 @@ export default function Player({
                 ? "bg-cyan-500/20 text-cyan-200 border-cyan-400/40"
                 : "text-slate-400 hover:text-white border-transparent hover:border-white/10"
             }`}
-            title="Keep Phone Awake & Background Playing"
+            title="Keep screen awake while listening"
           >
             <Smartphone className={`w-5 h-5 ${wakeLockActive ? "animate-pulse" : ""}`} />
             <span className="hidden lg:inline">{wakeLockActive ? "Screen Awake ON" : "Awake"}</span>
