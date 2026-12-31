@@ -38,6 +38,23 @@ export function loadLikedSongsSafe(storage) {
   return readJsonArray(LIKED_SONGS_KEY, storage).filter((t) => t && typeof t.title === "string" && t.title.trim());
 }
 
+export function loadMoodHistorySafe(storage) {
+  return readJsonArray(MOOD_HISTORY_KEY, storage)
+    .filter((item) => typeof item === "string" && item.trim())
+    .slice(0, 8);
+}
+
+export function loadUserPlaylistsSafe(storage) {
+  return readJsonArray(USER_PLAYLISTS_KEY, storage)
+    .filter((pl) => pl && typeof pl === "object" && !Array.isArray(pl) && typeof pl.title === "string" && pl.title.trim())
+    .map((pl) => ({
+      ...pl,
+      tracks: Array.isArray(pl.tracks)
+        ? pl.tracks.filter((t) => t && typeof t === "object" && typeof t.title === "string" && t.title.trim())
+        : []
+    }));
+}
+
 export function loadRecentlyPlayed(storage) {
   return readJsonArray(RECENTLY_PLAYED_KEY, storage)
     .filter((t) => t && typeof t.title === "string" && t.title.trim())

@@ -1,5 +1,6 @@
 // src/components/LyricsTheater.jsx
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Mic2,
   Maximize2,
@@ -621,8 +622,8 @@ export default function LyricsTheater({
       {/* =====================================================================
           IMMERSIVE FULLSCREEN GLOWING CYAN/BLUE LYRICS THEATER (Reference Photo!)
           ===================================================================== */}
-      {isFullscreen && (
-        <div className="fixed inset-0 z-[70] bg-[#050914] text-white flex flex-col justify-between overflow-hidden animate-in fade-in duration-300">
+      {isFullscreen && typeof document !== "undefined" && createPortal(
+        <div className="fixed inset-0 h-[100dvh] z-[100] bg-[#050914] text-white flex flex-col justify-between overflow-hidden animate-in fade-in duration-300">
           {/* Atmospheric blurred artwork glow background matching TV screenshot */}
           <div
             className="absolute inset-0 opacity-30 blur-xl md:blur-3xl scale-110 md:scale-125 pointer-events-none transition-opacity duration-700"
@@ -791,7 +792,8 @@ export default function LyricsTheater({
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

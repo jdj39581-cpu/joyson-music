@@ -8,6 +8,8 @@ import DiscoveryHome, { PlaylistSkeleton } from "./components/DiscoveryHome.jsx"
 import { publicApiFetch } from "./utils/apiClient.js";
 import {
   loadLikedSongsSafe,
+  loadMoodHistorySafe,
+  loadUserPlaylistsSafe,
   loadRecentlyPlayed,
   recordRecentlyPlayed
 } from "./utils/userLibrary.js";
@@ -121,15 +123,8 @@ export default function App() {
   const [localPlaybackInfo, setLocalPlaybackInfo] = useState({ hasTrack: false, title: "", artist: "", isPlaying: false });
   const [isListening, setIsListening] = useState(false);
 
-  // User Custom Playlists State
-  const [userPlaylists, setUserPlaylists] = useState(() => {
-    try {
-      const saved = localStorage.getItem(PLAYLISTS_KEY);
-      return saved ? JSON.parse(saved) : [];
-    } catch (e) {
-      return [];
-    }
-  });
+  // User Custom Playlists State (safely validated as array)
+  const [userPlaylists, setUserPlaylists] = useState(() => loadUserPlaylistsSafe());
   const [showCreatePlaylistModal, setShowCreatePlaylistModal] = useState(false);
   const [newPlaylistTitle, setNewPlaylistTitle] = useState("");
   const [newPlaylistDesc, setNewPlaylistDesc] = useState("");
@@ -379,11 +374,15 @@ export default function App() {
   const [searching, setSearching] = useState(false);
   const [showSearchDropdown, setShowSearchDropdown] = useState(false);
   const searchContainerRef = useRef(null);
+  const searchRequestIdRef = useRef(0);
+  const playlistAbortRef = useRef(null);
+  const playlistRequestIdRef = useRef(0);
 
-  // Debounced Universal Search across YouTube, Spotify & 100M+ global catalog
+  // Debounced Universal Search with AbortController & request-ID protection against stale responses
   useEffect(() => {
     const q = searchQuery.trim();
     if (!q || q.length < 2) {
+      searchRequestIdRef.current += 1;
       setSearchResults([]);
       setSpotifyCatalogResults({ tracks: [], artists: [], albums: [] });
       setSearching(false);
@@ -391,26 +390,40 @@ export default function App() {
       return;
     }
 
+    const reqId = ++searchRequestIdRef.current;
+    const controller = new AbortController();
     setSearching(true);
     setShowSearchDropdown(true);
 
     const timer = setTimeout(() => {
       Promise.all([
-        fetch(`/api/search?q=${encodeURIComponent(q)}`).then(r => r.json()).catch(() => ({ results: [] })),
-        fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, { credentials: "include" }).then(r => r.ok ? r.json() : { tracks: [], artists: [], albums: [] }).catch(() => ({ tracks: [], artists: [], albums: [] }))
+        fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal })
+          .then(r => r.json())
+          .catch(() => ({ results: [] })),
+        fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, { credentials: "include", signal: controller.signal })
+          .then(r => (r.ok ? r.json() : { tracks: [], artists: [], albums: [] }))
+          .catch(() => ({ tracks: [], artists: [], albums: [] }))
       ])
         .then(([uni, spCat]) => {
-          setSearchResults(uni.results || []);
+          if (reqId !== searchRequestIdRef.current || controller.signal.aborted) return;
+          setSearchResults(Array.isArray(uni?.results) ? uni.results : []);
           setSpotifyCatalogResults({
-            tracks: spCat.tracks || [],
-            artists: spCat.artists || [],
-            albums: spCat.albums || []
+            tracks: Array.isArray(spCat?.tracks) ? spCat.tracks : [],
+            artists: Array.isArray(spCat?.artists) ? spCat.artists : [],
+            albums: Array.isArray(spCat?.albums) ? spCat.albums : []
           });
         })
-        .finally(() => setSearching(false));
+        .finally(() => {
+          if (reqId === searchRequestIdRef.current && !controller.signal.aborted) {
+            setSearching(false);
+          }
+        });
     }, 280);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [searchQuery]);
 
   // Click outside listener to dismiss live search dropdown
@@ -442,10 +455,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(HISTORY_KEY);
-      if (saved) setHistory(JSON.parse(saved));
-    } catch (e) {}
+    setHistory(loadMoodHistorySafe());
 
     fetch("/api/network-info")
       .then(res => res.json())
@@ -523,17 +533,24 @@ export default function App() {
   };
 
   const handleSelectSpotifyOfficialPlaylist = async (spotifyId, defaultTitle) => {
+    if (playlistAbortRef.current) playlistAbortRef.current.abort();
+    const controller = new AbortController();
+    playlistAbortRef.current = controller;
+    const reqId = ++playlistRequestIdRef.current;
+
     setSelectedSidebarId(`spotify_${spotifyId}`);
     setLoading(true);
     setError(null);
     setActiveTab("home");
 
     try {
-      const res = await fetch(`/api/spotify/playlist/${spotifyId}`);
+      const res = await fetch(`/api/spotify/playlist/${spotifyId}`, { signal: controller.signal });
+      if (reqId !== playlistRequestIdRef.current || controller.signal.aborted) return;
       if (!res.ok) {
         throw new Error("Could not load public Spotify playlist metadata");
       }
       const data = await res.json();
+      if (reqId !== playlistRequestIdRef.current || controller.signal.aborted) return;
       if (data.playlist) {
         setPlaylist({
           mood: data.playlist.title,
@@ -559,9 +576,12 @@ export default function App() {
         });
       }
     } catch (e) {
+      if (e?.name === "AbortError" || reqId !== playlistRequestIdRef.current || controller.signal.aborted) return;
       handleMoodSubmit(defaultTitle || "Top Hits");
     } finally {
-      setLoading(false);
+      if (reqId === playlistRequestIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   };
 
@@ -583,6 +603,11 @@ export default function App() {
   };
 
   const handleMoodSubmit = async (mood, shouldSaveHistory = true) => {
+    if (playlistAbortRef.current) playlistAbortRef.current.abort();
+    const controller = new AbortController();
+    playlistAbortRef.current = controller;
+    const reqId = ++playlistRequestIdRef.current;
+
     setLoading(true);
     setError(null);
     setLastMood(mood);
@@ -593,7 +618,10 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mood }),
+        signal: controller.signal
       });
+
+      if (reqId !== playlistRequestIdRef.current || controller.signal.aborted) return;
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
@@ -601,16 +629,20 @@ export default function App() {
       }
 
       const data = await response.json();
+      if (reqId !== playlistRequestIdRef.current || controller.signal.aborted) return;
       setPlaylist(data);
       if (shouldSaveHistory) {
         saveToHistory(mood);
       }
     } catch (e) {
+      if (e?.name === "AbortError" || reqId !== playlistRequestIdRef.current || controller.signal.aborted) return;
       const msg = String(e?.message || "");
       const isNetworkFailure = !msg || /failed to fetch|networkerror|load failed/i.test(msg);
       setError(isNetworkFailure ? "Our music server is temporarily unavailable. Please try again shortly." : msg);
     } finally {
-      setLoading(false);
+      if (reqId === playlistRequestIdRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   };
 

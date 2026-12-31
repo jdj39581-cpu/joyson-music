@@ -68,6 +68,7 @@ export default function MyMusic({
   const isDraggingSeekRef = useRef(false);
   const lastMediaPosPushRef = useRef(0);
   const lastPauseSignalRef = useRef(pauseSignal);
+  const playRequestIdRef = useRef(0);
   const isMountedRef = useRef(true);
 
   const resumeRef = useRef(null);
@@ -112,6 +113,7 @@ export default function MyMusic({
   }, [stopAudioElementSafely]);
 
   const pausePlayback = useCallback(() => {
+    playRequestIdRef.current += 1;
     const audio = audioRef.current;
     if (audio) {
       try {
@@ -146,6 +148,7 @@ export default function MyMusic({
       const audio = audioRef.current;
       if (!track || !audio) return;
 
+      const reqId = ++playRequestIdRef.current;
       onClaimMediaSession?.();
       setErrorMsg("");
       setCurrentIndex(index);
@@ -154,6 +157,7 @@ export default function MyMusic({
 
       const url = urlRegistryRef.current?.create(track.id, track.file);
       if (!url) {
+        if (reqId !== playRequestIdRef.current) return;
         setIsPlaying(false);
         setErrorMsg(`Could not load "${track.title}". Please re-select the file.`);
         return;
@@ -167,7 +171,7 @@ export default function MyMusic({
 
       try {
         await audio.play();
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || reqId !== playRequestIdRef.current) return;
         setIsPlaying(true);
         if (Number.isFinite(audio.duration) && audio.duration > 0) {
           setDuration(audio.duration);
@@ -179,8 +183,9 @@ export default function MyMusic({
             // Ignore
           }
         }
-      } catch {
-        if (!isMountedRef.current) return;
+      } catch (err) {
+        if (!isMountedRef.current || reqId !== playRequestIdRef.current) return;
+        if (err?.name === "AbortError") return;
         setIsPlaying(false);
         setErrorMsg(
           `This browser could not play "${track.title}" (${track.format}). Try MP3, M4A, AAC, WAV, or OGG.`
@@ -201,11 +206,12 @@ export default function MyMusic({
       return;
     }
 
+    const reqId = ++playRequestIdRef.current;
     onClaimMediaSession?.();
     setErrorMsg("");
     try {
       await audio.play();
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || reqId !== playRequestIdRef.current) return;
       setIsPlaying(true);
       if ("mediaSession" in navigator) {
         try {
@@ -214,7 +220,9 @@ export default function MyMusic({
           // Ignore
         }
       }
-    } catch {
+    } catch (err) {
+      if (!isMountedRef.current || reqId !== playRequestIdRef.current) return;
+      if (err?.name === "AbortError") return;
       await playTrackAtIndex(idx);
     }
   }, [onClaimMediaSession, playTrackAtIndex]);
@@ -437,6 +445,7 @@ export default function MyMusic({
     const prevIdx = currentIndexRef.current;
 
     if (isRemovingActive) {
+      playRequestIdRef.current += 1;
       stopAudioElementSafely();
       setIsPlaying(false);
       setCurrentTime(0);
@@ -459,6 +468,7 @@ export default function MyMusic({
   };
 
   const handleClearAll = () => {
+    playRequestIdRef.current += 1;
     stopAudioElementSafely();
     urlRegistryRef.current?.revokeAll();
     setTracks([]);

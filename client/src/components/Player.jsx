@@ -1,5 +1,6 @@
 // src/components/Player.jsx
 import React, { useState, useEffect, useRef, useMemo, useCallback, memo } from "react";
+import { loadLikedSongsSafe } from "../utils/userLibrary.js";
 import { 
   Play, 
   Pause, 
@@ -767,14 +768,7 @@ export default function Player({
   const [isCinemaMode, setIsCinemaMode] = useState(false);
 
   // Liked Songs
-  const [likedSongs, setLikedSongs] = useState(() => {
-    try {
-      const saved = localStorage.getItem("aurabeat_liked_songs");
-      return saved ? JSON.parse(saved) : [];
-    } catch (e) {
-      return [];
-    }
-  });
+  const [likedSongs, setLikedSongs] = useState(() => loadLikedSongsSafe());
   const [showLikedOnly, setShowLikedOnly] = useState(false);
 
   // Real-Time Synchronized Lyrics State
@@ -833,7 +827,14 @@ export default function Player({
 
   // Mobile Screen Wake Lock API State ("Keep Phone Playing / Screen Awake")
   const [wakeLockActive, setWakeLockActive] = useState(false);
+  const wakeLockActiveRef = useRef(false);
+  wakeLockActiveRef.current = wakeLockActive;
   const wakeLockSentinelRef = useRef(null);
+  const isMountedRef = useRef(true);
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const togglePlayRef = useRef(null);
+  const toggleMuteRef = useRef(null);
 
   const audioRef = useRef(null);
   const ytPlayerRef = useRef(null);
@@ -873,43 +874,65 @@ export default function Player({
   const isMutedRef = useRef(isMuted);
   isMutedRef.current = isMuted;
 
-  // Screen Wake Lock API Request / Release
+  // Screen Wake Lock API Request / Release (guarded against unmount & self-cancellation)
   const requestWakeLock = async () => {
-    if ('wakeLock' in navigator) {
-      try {
-        wakeLockSentinelRef.current = await navigator.wakeLock.request('screen');
+    if (!('wakeLock' in navigator) || !isMountedRef.current) return false;
+    try {
+      if (wakeLockSentinelRef.current && !wakeLockSentinelRef.current.released) {
         setWakeLockActive(true);
-        wakeLockSentinelRef.current.addEventListener('release', () => {
-          setWakeLockActive(false);
-        });
-      } catch (err) {
-        setWakeLockActive(false);
+        return true;
       }
+      const sentinel = await navigator.wakeLock.request('screen');
+      if (!isMountedRef.current) {
+        try { await sentinel.release(); } catch (e) {}
+        return false;
+      }
+      wakeLockSentinelRef.current = sentinel;
+      setWakeLockActive(true);
+      sentinel.addEventListener('release', () => {
+        if (wakeLockSentinelRef.current === sentinel) {
+          wakeLockSentinelRef.current = null;
+          if (isMountedRef.current) {
+            setWakeLockActive(false);
+          }
+        }
+      });
+      return true;
+    } catch (err) {
+      if (isMountedRef.current) setWakeLockActive(false);
+      return false;
     }
   };
 
   const releaseWakeLock = async () => {
-    if (wakeLockSentinelRef.current) {
+    const sentinel = wakeLockSentinelRef.current;
+    wakeLockSentinelRef.current = null;
+    if (sentinel) {
       try {
-        await wakeLockSentinelRef.current.release();
-        wakeLockSentinelRef.current = null;
+        if (!sentinel.released) await sentinel.release();
       } catch (e) {}
-      setWakeLockActive(false);
     }
+    if (isMountedRef.current) setWakeLockActive(false);
   };
 
   const toggleWakeLock = async () => {
-    if (wakeLockActive) {
+    if (wakeLockActiveRef.current) {
       await releaseWakeLock();
       showToast("Screen Awake: OFF (default system sleep).");
     } else {
-      await requestWakeLock();
-      showToast("Screen Awake: ON — keeps screen on while JOYSON VIBES is open.");
+      const acquired = await requestWakeLock();
+      showToast(
+        acquired
+          ? "Screen Awake: ON — keeps screen on while JOYSON VIBES is open."
+          : "Screen Awake unavailable on this browser or power mode."
+      );
     }
   };
 
-  // Sync actual playback state & Wake Lock cleanly when returning from screen-lock or another app
+  // Sync actual playback state & reacquire Wake Lock cleanly when returning to foreground
+  // Cleanup runs ONLY on unmount so toggling wakeLockActive ON never releases itself!
   useEffect(() => {
+    isMountedRef.current = true;
     const handleVisibilityChange = async () => {
       if (document.visibilityState !== 'visible') return;
 
@@ -931,7 +954,7 @@ export default function Player({
           if (mediaSessionOwnerRef.current === 'online' && 'mediaSession' in navigator) {
             navigator.mediaSession.playbackState = actuallyPlaying ? 'playing' : 'paused';
           }
-          if (actuallyPlaying && wakeLockActive) {
+          if (actuallyPlaying && wakeLockActiveRef.current) {
             await requestWakeLock();
           }
           return;
@@ -947,7 +970,7 @@ export default function Player({
           if (mediaSessionOwnerRef.current === 'online' && 'mediaSession' in navigator) {
             navigator.mediaSession.playbackState = actuallyPlaying ? 'playing' : 'paused';
           }
-          if (actuallyPlaying && wakeLockActive) {
+          if (actuallyPlaying && wakeLockActiveRef.current) {
             await requestWakeLock();
           }
         }
@@ -955,10 +978,11 @@ export default function Player({
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
+      isMountedRef.current = false;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       releaseWakeLock();
     };
-  }, [wakeLockActive]);
+  }, []);
 
   // Load YouTube IFrame API for fallback Full-Length Audio Playback
   useEffect(() => {
@@ -1235,24 +1259,32 @@ export default function Player({
     };
   }, []);
 
-  // Global Keyboard Shortcuts (Space, J, L, N, P, M, F, Esc)
+  // Global Keyboard Shortcuts (isolated from My Music, modifier keys & editable/interactive elements)
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+      if (activeTabRef.current === 'local') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(activeEl.tagName) || activeEl.isContentEditable)
+      ) {
+        return;
+      }
 
       if (e.code === 'Space') {
         e.preventDefault();
-        togglePlay();
+        togglePlayRef.current?.();
       } else if (e.key === 'j' || e.key === 'J' || e.code === 'ArrowLeft') {
-        handleSkipSeconds(-10);
+        handleSkipSecondsRef.current?.(-10);
       } else if (e.key === 'l' || e.key === 'L' || e.code === 'ArrowRight') {
-        handleSkipSeconds(10);
+        handleSkipSecondsRef.current?.(10);
       } else if (e.key === 'n' || e.key === 'N') {
-        handleNextTrack();
+        handleNextTrackRef.current?.();
       } else if (e.key === 'p' || e.key === 'P') {
-        handlePrevTrack();
+        handlePrevTrackRef.current?.();
       } else if (e.key === 'm' || e.key === 'M') {
-        toggleMute();
+        toggleMuteRef.current?.();
       } else if (e.key === 'f' || e.key === 'F') {
         setIsLyricsFullscreen(prev => !prev);
       } else if (e.code === 'Escape') {
@@ -1263,7 +1295,7 @@ export default function Player({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPlaying, currentTime, currentTrackIndex, isMuted, activePlaybackEngine]);
+  }, []);
 
   useEffect(() => {
     // Preserve EVERY imported Spotify track (including intentional duplicates).
@@ -1983,6 +2015,9 @@ export default function Player({
       return;
     }
     const playReqId = ++activePlayRequestIdRef.current;
+    if (typeof onClaimMediaSession === "function") {
+      onClaimMediaSession();
+    }
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute("src");
@@ -2127,6 +2162,9 @@ export default function Player({
   playHtml5AudioRef.current = playHtml5Audio;
 
   const pausePlayback = () => {
+    // Cancel any in-flight track lookup or pending YouTube init timer so online audio never starts over My Music
+    activePlayRequestIdRef.current += 1;
+    clearPendingYtLoad();
     if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
       try { ytPlayerRef.current.pauseVideo(); } catch (e) {}
     }
@@ -2537,6 +2575,8 @@ export default function Player({
   playTrackRef.current = playTrack;
   addToQueueRef.current = addToQueue;
   toggleLikeRef.current = toggleLike;
+  togglePlayRef.current = togglePlay;
+  toggleMuteRef.current = toggleMute;
 
   return (
     <div className="w-full min-w-0 overflow-x-hidden space-y-6 pb-28 md:pb-24 font-sans text-white select-none">
@@ -2547,7 +2587,9 @@ export default function Player({
       >
         <div
           id="official-youtube-player-wrap"
-          className="w-full min-w-[200px] min-h-[200px] sm:w-[356px] h-[200px] rounded-xl overflow-hidden bg-black flex-shrink-0 border border-white/10"
+          className={`w-full min-w-[200px] min-h-[200px] sm:w-[356px] h-[200px] rounded-xl overflow-hidden bg-black flex-shrink-0 border border-white/10 ${
+            isLyricsFullscreen ? "invisible pointer-events-none" : ""
+          }`}
         >
           <div id="official-youtube-player" className="w-full h-full min-w-[200px] min-h-[200px]" />
         </div>
