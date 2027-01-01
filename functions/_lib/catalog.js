@@ -1,0 +1,531 @@
+// functions/_lib/catalog.js
+// Pure Web Standard music discovery, mood detection, track-audio & enrichment helpers
+// for Cloudflare Pages Functions (zero express, fs, os, axios, dotenv, or SDK deps).
+// Preserves Stage D improvements: honest null stats, word-boundary matching, Konkani artwork fixes.
+
+import { fetchWithTimeout, normalizeOrigin } from './http.js';
+import { SONG_DATABASE, LANGUAGE_DISCOVERY_QUERIES, POPULAR_PLAYLIST_FALLBACKS } from './songs.js';
+
+const AUDIO_CACHE_HIT_TTL_SEC = 6 * 60 * 60; // 6 hours
+const AUDIO_CACHE_MISS_TTL_SEC = 5 * 60; // 5 minutes
+const MAX_EXISTING_TITLES = 500;
+const MAX_TITLE_CHARS = 200;
+const DEFAULT_FALLBACK_ARTWORK = 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600&auto=format&fit=crop&q=80';
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function hasWholeWord(text, term) {
+  if (!text || !term) return false;
+  const pattern = new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegExp(term)}(?=$|[^\\p{L}\\p{N}])`, 'iu');
+  return pattern.test(text);
+}
+
+export function normalizeTitle(str) {
+  const base = (str || '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/\(.*?\)/g, '')
+    .replace(/\[.*?\]/g, '');
+  return (base.match(/[\p{L}\p{M}\p{N}]/gu) || []).join('');
+}
+
+function isDuplicate(title, existingSet) {
+  const norm = normalizeTitle(title);
+  if (!norm) return false;
+  for (const ex of existingSet) {
+    if (ex === norm || (ex.length > 4 && norm.length > 4 && (ex.includes(norm) || norm.includes(ex)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function shuffleArray(array) {
+  const arr = [...array];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function getEdgeCache(cacheImpl) {
+  if (cacheImpl) return cacheImpl;
+  try {
+    if (typeof caches !== 'undefined' && caches?.default) return caches.default;
+  } catch {}
+  return null;
+}
+
+function formatDurationMs(durationMs) {
+  if (!durationMs || durationMs <= 0) return null;
+  const mins = Math.floor(durationMs / 60000);
+  const secs = Math.floor((durationMs % 60000) / 1000);
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
+export function detectLanguage(query = '') {
+  const lower = String(query).toLowerCase();
+  if (hasWholeWord(lower, 'kannada') || hasWholeWord(lower, 'sandalwood')) return 'kannada';
+  if (hasWholeWord(lower, 'konkani') || hasWholeWord(lower, 'goa') || hasWholeWord(lower, 'mangalore')) return 'konkani';
+  if (hasWholeWord(lower, 'telugu') || hasWholeWord(lower, 'tollywood')) return 'telugu';
+  if (hasWholeWord(lower, 'malayalam') || hasWholeWord(lower, 'mollywood') || hasWholeWord(lower, 'kerala')) return 'malayalam';
+  if (hasWholeWord(lower, 'tamil') || hasWholeWord(lower, 'kollywood')) return 'tamil';
+  if (hasWholeWord(lower, 'punjabi')) return 'punjabi';
+  if (hasWholeWord(lower, 'hindi') || hasWholeWord(lower, 'bollywood') || hasWholeWord(lower, 'desi')) return 'hindi';
+  if (hasWholeWord(lower, 'english') || hasWholeWord(lower, 'pop') || hasWholeWord(lower, 'western') || hasWholeWord(lower, 'billboard')) return 'english';
+  return null;
+}
+
+export async function searchLiveMusicCatalog(query, country = 'IN', limit = 40, fetchImpl = globalThis.fetch) {
+  try {
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=${encodeURIComponent(country)}&entity=song&limit=${limit}`;
+    const res = await fetchWithTimeout(url, { method: 'GET', headers: { Accept: 'application/json' } }, 3500, fetchImpl);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const results = Array.isArray(data?.results) ? data.results : [];
+
+    return results.map(r => {
+      const durationMs = r.trackTimeMillis || 0;
+      return {
+        title: r.trackName,
+        artist: r.artistName,
+        album: r.collectionName || '',
+        duration: formatDurationMs(durationMs),
+        durationMs: durationMs > 0 ? durationMs : null,
+        durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
+        durationKnown: durationMs > 0,
+        streamCount: null,
+        popularity: null,
+        reason: 'Trending from global catalog',
+        artworkUrl: r.artworkUrl100 ? r.artworkUrl100.replace('100x100bb.jpg', '600x600bb.jpg') : null,
+        previewUrl: r.previewUrl || null,
+        spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(r.trackName + ' ' + r.artistName)}`,
+        youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(r.trackName + ' ' + r.artistName + ' official song')}`,
+        appleMusicUrl: r.trackViewUrl || null,
+        candidateVideoIds: [],
+        youtubeVideoId: null
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchRealTrackAudio(
+  title,
+  artist = '',
+  { fetchImpl = globalThis.fetch, cacheImpl = null, cacheOrigin = null, waitUntil = null } = {}
+) {
+  const cleanTitle = String(title || '').trim();
+  const cleanArtist = String(artist || '').trim();
+  const cacheKey = `${cleanTitle.toLowerCase()}::${cleanArtist.toLowerCase()}`;
+  const edgeCache = getEdgeCache(cacheImpl);
+  const safeOrigin = normalizeOrigin(cacheOrigin);
+  const cacheReq = (edgeCache && safeOrigin)
+    ? new Request(`${safeOrigin}/__cache/track-audio?k=${encodeURIComponent(cacheKey)}`, { method: 'GET' })
+    : null;
+
+  if (edgeCache && cacheReq) {
+    try {
+      const hit = await edgeCache.match(cacheReq);
+      if (hit) {
+        return await hit.json();
+      }
+    } catch {}
+  }
+
+  const primaryArtist = cleanArtist.split(',')[0].split('&')[0].trim();
+  const searchQueries = [
+    `${cleanTitle} ${primaryArtist}`.trim(),
+    `${cleanTitle} ${cleanArtist}`.trim(),
+    cleanTitle
+  ];
+  const seenQ = new Set();
+
+  const writeCache = async (value, ttlSec) => {
+    if (!edgeCache || !cacheReq) return;
+    const resp = new Response(JSON.stringify(value), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': `public, max-age=${ttlSec}`
+      }
+    });
+    const p = Promise.resolve(edgeCache.put(cacheReq, resp)).catch(() => {});
+    if (typeof waitUntil === 'function') waitUntil(p);
+    else await p;
+  };
+
+  for (const q of searchQueries) {
+    if (!q || seenQ.has(q)) continue;
+    seenQ.add(q);
+    try {
+      const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=2`;
+      const res = await fetchWithTimeout(url, { method: 'GET', headers: { Accept: 'application/json' } }, 1500, fetchImpl);
+      if (!res.ok) continue;
+      const data = await res.json();
+      const results = Array.isArray(data?.results) ? data.results : [];
+      const match = results.find(r => r.previewUrl) || results[0];
+      if (match) {
+        const durationMs = match.trackTimeMillis || 0;
+        const audioResult = {
+          realTitle: cleanTitle,
+          realArtist: cleanArtist,
+          album: match.collectionName || '',
+          artworkUrl: match.artworkUrl100 ? match.artworkUrl100.replace('100x100bb.jpg', '600x600bb.jpg') : null,
+          previewUrl: match.previewUrl || null,
+          duration: formatDurationMs(durationMs),
+          durationMs: durationMs > 0 ? durationMs : null,
+          durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
+          durationKnown: durationMs > 0,
+          appleMusicUrl: match.trackViewUrl || null
+        };
+        await writeCache(audioResult, AUDIO_CACHE_HIT_TTL_SEC);
+        return audioResult;
+      }
+    } catch {}
+  }
+
+  const defaultResult = {
+    realTitle: cleanTitle,
+    realArtist: cleanArtist,
+    album: '',
+    artworkUrl: null,
+    previewUrl: null,
+    duration: null,
+    durationMs: null,
+    durationSeconds: null,
+    durationKnown: false,
+    appleMusicUrl: null
+  };
+  await writeCache(defaultResult, AUDIO_CACHE_MISS_TTL_SEC);
+  return defaultResult;
+}
+
+export function enrichTracksFast(tracks, defaultLanguage = null) {
+  return (tracks || []).map(t => {
+    const songTitle = t.title;
+    const songArtist = t.artist;
+    const popScore = typeof t.popularity === 'number' ? t.popularity : null;
+    const streams = t.streamCount || null;
+    const ytQuery = encodeURIComponent(`${songTitle} ${songArtist} official song`);
+    const hasKnownDuration = Boolean(
+      t.durationKnown === true ||
+      (typeof t.durationSeconds === 'number' && t.durationSeconds > 5) ||
+      (typeof t.durationMs === 'number' && t.durationMs > 5000) ||
+      (typeof t.duration === 'string' && /^\d{1,2}:\d{2}$/.test(t.duration.trim()))
+    );
+    const cachedVideoIds = Array.isArray(t.candidateVideoIds) && t.candidateVideoIds.length > 0
+      ? t.candidateVideoIds
+      : (t.youtubeVideoId ? [t.youtubeVideoId] : []);
+    const resolvedVideoId = t.youtubeVideoId || cachedVideoIds[0] || null;
+
+    return {
+      title: songTitle,
+      artist: songArtist,
+      album: t.album || '',
+      language: t.language || defaultLanguage || null,
+      duration: hasKnownDuration ? t.duration : null,
+      durationMs: t.durationMs || null,
+      durationSeconds: t.durationSeconds || null,
+      durationKnown: hasKnownDuration,
+      popularity: popScore,
+      streamCount: streams,
+      reason: t.reason || 'Popular Blockbuster DJ Hit',
+      artworkUrl: t.artworkUrl || (resolvedVideoId ? `https://i.ytimg.com/vi/${resolvedVideoId}/hqdefault.jpg` : DEFAULT_FALLBACK_ARTWORK),
+      previewUrl: t.previewUrl || null,
+      youtubeVideoId: resolvedVideoId,
+      candidateVideoIds: cachedVideoIds,
+      spotifyUrl: t.spotifyUrl || `https://open.spotify.com/search/${encodeURIComponent(songTitle + ' ' + songArtist)}`,
+      youtubeUrl: resolvedVideoId
+        ? `https://www.youtube.com/watch?v=${resolvedVideoId}`
+        : `https://www.youtube.com/results?search_query=${ytQuery}`,
+      appleMusicUrl: t.appleMusicUrl || null
+    };
+  });
+}
+
+export function deduplicateTracks(trackList) {
+  const seen = new Set();
+  return (trackList || []).filter(t => {
+    if (!t || !t.title) return false;
+    const key = normalizeTitle(t.title);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export async function detectMoodMetadata(rawInput, { geminiApiKey = null, fetchImpl = globalThis.fetch } = {}) {
+  const text = String(rawInput || '').trim();
+  const lower = text.toLowerCase();
+
+  const MOOD_RULES = [
+    { keys: ['heartbreak', 'broken', 'sad', 'lonely', 'cry', 'miss', 'breakup', 'pain'], detectedMood: 'Heartbreak & Melancholy', emoji: '💔', colorTheme: ['#3b82f6', '#1e1b4b'], searchQuery: 'sad soulful romantic songs' },
+    { keys: ['rain', 'monsoon', 'storm', 'cloudy'], detectedMood: 'Rainy Day Vibes', emoji: '🌧️', colorTheme: ['#06b6d4', '#0f172a'], searchQuery: 'rainy monsoon romantic acoustic songs' },
+    { keys: ['workout', 'gym', 'beast', 'run', 'fitness', 'pump', 'cardio'], detectedMood: 'High-Octane Workout', emoji: '🔥', colorTheme: ['#ef4444', '#7c2d12'], searchQuery: 'high energy workout gym hype songs' },
+    { keys: ['party', 'dance', 'club', 'dj', 'friday', 'wedding', 'mass'], detectedMood: 'Party & Dance Energy', emoji: '💃', colorTheme: ['#ec4899', '#3b0764'], searchQuery: 'party dance club dj hits' },
+    { keys: ['romantic', 'love', 'date', 'crush', 'cuddle', 'kiss', 'ishq'], detectedMood: 'Pure Romance', emoji: '❤️', colorTheme: ['#f43f5e', '#4c0519'], searchQuery: 'romantic love melodious hits' },
+    { keys: ['chill', 'lofi', 'relax', 'coffee', 'calm', 'sleep', 'peace', 'study', 'focus'], detectedMood: 'Chill & Deep Focus', emoji: '🌙', colorTheme: ['#22d3ee', '#0f172a'], searchQuery: 'chill lofi acoustic relax beats' },
+    { keys: ['drive', 'night', 'highway', 'midnight', 'car', 'synth'], detectedMood: 'Midnight Drive', emoji: '🚗', colorTheme: ['#06b6d4', '#1e293b'], searchQuery: 'night drive synthwave chill pop' },
+    { keys: ['happy', 'sunny', 'morning', 'joy', 'feel good', 'celebrate'], detectedMood: 'Feel-Good Euphoria', emoji: '☀️', colorTheme: ['#22c55e', '#064e3b'], searchQuery: 'happy feel good upbeat pop hits' }
+  ];
+
+  for (const rule of MOOD_RULES) {
+    if (rule.keys.some(k => hasWholeWord(lower, k))) {
+      return { ...rule, searchQuery: text.split(/\s+/).length >= 3 ? `${rule.searchQuery} ${text}` : text };
+    }
+  }
+
+  // Optional direct Gemini REST call (no SDK, never logs key or fails mood generation)
+  const key = typeof geminiApiKey === 'string' ? geminiApiKey.trim() : '';
+  if (key && text.split(/\s+/).length >= 3) {
+    try {
+      const prompt = `Analyze the user's music mood/request: "${text}". Return ONLY valid JSON: {"detectedMood":"Short 2-3 word mood name","emoji":"1 emoji","searchQuery":"4-6 music search keywords matching the mood","vibeDescription":"1 sentence description"}`;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(key)}`;
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.4, maxOutputTokens: 200 }
+          })
+        },
+        2200,
+        fetchImpl
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        const cleaned = rawText.trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+        const parsed = JSON.parse(cleaned);
+        if (parsed && parsed.searchQuery) {
+          return {
+            detectedMood: parsed.detectedMood || 'Custom Vibe',
+            emoji: parsed.emoji || '🎵',
+            colorTheme: ['#06b6d4', '#0f172a'],
+            searchQuery: parsed.searchQuery,
+            vibeDescription: parsed.vibeDescription || null
+          };
+        }
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
+export async function searchUniversalMusicCatalog(query, limit = 40, { fetchImpl = globalThis.fetch } = {}) {
+  const qLower = String(query || '').toLowerCase().trim();
+  if (!qLower) return [];
+
+  const localMatches = [];
+  for (const lang of Object.keys(SONG_DATABASE)) {
+    const matched = SONG_DATABASE[lang].filter(s =>
+      s.title.toLowerCase().includes(qLower) ||
+      s.artist.toLowerCase().includes(qLower)
+    );
+    if (matched.length > 0) {
+      localMatches.push(...matched.map(s => ({ ...s, language: s.language || lang })));
+    }
+  }
+
+  // Official iTunes IN + US parallel search (conserves YouTube Data API quota for playback!)
+  const [itunesInRes, itunesUsRes] = await Promise.allSettled([
+    searchLiveMusicCatalog(query, 'IN', 35, fetchImpl),
+    searchLiveMusicCatalog(query, 'US', 25, fetchImpl)
+  ]);
+
+  const itunesIn = itunesInRes.status === 'fulfilled' ? itunesInRes.value : [];
+  const itunesUs = itunesUsRes.status === 'fulfilled' ? itunesUsRes.value : [];
+  const unique = deduplicateTracks([...localMatches, ...itunesIn, ...itunesUs]);
+  return unique.slice(0, limit);
+}
+
+export async function analyzeMoodAndRecommend(
+  mood,
+  options = {},
+  { geminiApiKey = null, fetchImpl = globalThis.fetch } = {}
+) {
+  const detectedLang = detectLanguage(mood);
+
+  if (detectedLang && SONG_DATABASE[detectedLang]) {
+    const rawCurated = SONG_DATABASE[detectedLang];
+    let combinedList;
+    if (options.shuffle) {
+      combinedList = shuffleArray(rawCurated);
+      if (combinedList.length > 1 && combinedList[0].title === rawCurated[0].title) {
+        const swapIdx = 1 + Math.floor(Math.random() * (combinedList.length - 1));
+        [combinedList[0], combinedList[swapIdx]] = [combinedList[swapIdx], combinedList[0]];
+      }
+    } else {
+      combinedList = [...rawCurated].sort((a, b) => (b.popularity || 80) - (a.popularity || 80));
+    }
+
+    const enrichedTracks = enrichTracksFast(deduplicateTracks(combinedList), detectedLang);
+
+    const langTitles = {
+      kannada: 'Kannada Blockbuster DJ Hits & Sandalwood Mix',
+      hindi: 'Bollywood DJ Remixes & Party Hits',
+      konkani: 'Konkani Coastal Baila & Brass Classics',
+      telugu: 'Telugu Mass Anthems & DJ Blockbusters',
+      malayalam: 'Malayalam Viral Party Hits & Beats',
+      tamil: 'Tamil Mass Kuthu & Party Anthems',
+      punjabi: 'Punjabi Banger DJ Hits & Trap Pop',
+      english: 'Global Billboard Top DJ & Pop Hits'
+    };
+
+    const langDescriptions = {
+      kannada: '100% pure Sandalwood high-bass mass beats, party DJ hits, and evergreen romantic chartbusters.',
+      hindi: '100% pure Bollywood party remixes, high-energy dance anthems, and top-streamed love hits.',
+      konkani: '100% pure Goan and Mangalorean coastal baila anthems, brass jazz, and festive dance classics.',
+      telugu: '100% pure Tollywood blockbuster party tracks, electrifying mass beats, and top dance hits.',
+      malayalam: '100% pure Mollywood viral party anthems, trap grooves, and high-energy festival beats.',
+      tamil: '100% pure Kollywood mass kuthu anthems, high-voltage dance beats, and chartbuster melodies.',
+      punjabi: '100% pure high-energy Punjabi trap bangers, urban hip-hop swagger, and club DJ hits.',
+      english: '100% pure global Billboard dance pop, synthwave chartbusters, and high-energy party anthems.'
+    };
+
+    const langEmojis = {
+      kannada: '🟡❤️',
+      hindi: '🇮🇳💃',
+      konkani: '🌴🌊',
+      telugu: '🕺🔥',
+      malayalam: '🥥🌴',
+      tamil: '✨🔥',
+      punjabi: '👳💥',
+      english: '🇺🇸🎵'
+    };
+
+    const colorThemes = {
+      kannada: ['#eab308', '#dc2626'],
+      hindi: ['#f59e0b', '#ef4444'],
+      konkani: ['#10b981', '#06b6d4'],
+      telugu: ['#8b5cf6', '#ec4899'],
+      malayalam: ['#059669', '#10b981'],
+      tamil: ['#f97316', '#ef4444'],
+      punjabi: ['#e11d48', '#f59e0b'],
+      english: ['#3b82f6', '#8b5cf6']
+    };
+
+    return {
+      vibeTitle: langTitles[detectedLang] || `${detectedLang.toUpperCase()} Collection`,
+      vibeDescription: langDescriptions[detectedLang] || `100% authentic ${detectedLang} songs.`,
+      emoji: langEmojis[detectedLang] || '🎵✨',
+      genre: `${detectedLang.charAt(0).toUpperCase() + detectedLang.slice(1)} Hits`,
+      energy: '98% High Voltage',
+      colorTheme: colorThemes[detectedLang] || ['#6366f1', '#a855f7'],
+      spotifySearchQuery: `${detectedLang} party songs`,
+      playlistEmbedId: POPULAR_PLAYLIST_FALLBACKS[detectedLang] || POPULAR_PLAYLIST_FALLBACKS.party,
+      spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(detectedLang + ' top party hits')}`,
+      tracks: deduplicateTracks(enrichedTracks)
+    };
+  }
+
+  const moodMeta = await detectMoodMetadata(mood, { geminiApiKey, fetchImpl });
+  const searchQuery = moodMeta?.searchQuery || mood;
+  let baseTracks = await searchUniversalMusicCatalog(searchQuery, 50, { fetchImpl });
+
+  if (baseTracks.length === 0 && searchQuery !== mood) {
+    baseTracks = await searchUniversalMusicCatalog(mood, 40, { fetchImpl });
+  }
+  if (baseTracks.length === 0) {
+    baseTracks = SONG_DATABASE.hindi;
+  }
+
+  let sortedFinal;
+  if (options.shuffle) {
+    sortedFinal = shuffleArray(baseTracks);
+    if (sortedFinal.length > 1 && sortedFinal[0].title === baseTracks[0].title) {
+      const swapIdx = 1 + Math.floor(Math.random() * (sortedFinal.length - 1));
+      [sortedFinal[0], sortedFinal[swapIdx]] = [sortedFinal[swapIdx], sortedFinal[0]];
+    }
+  } else {
+    sortedFinal = [...baseTracks].sort((a, b) => (b.popularity || 80) - (a.popularity || 80));
+  }
+
+  const enrichedTracks = enrichTracksFast(deduplicateTracks(sortedFinal));
+  return {
+    vibeTitle: moodMeta?.detectedMood || `${mood.charAt(0).toUpperCase() + mood.slice(1)} Mix`,
+    detectedMood: moodMeta?.detectedMood || null,
+    vibeDescription: moodMeta?.vibeDescription || `AI-curated tracks for "${mood}" with real-time synchronized lyrics.`,
+    emoji: moodMeta?.emoji || '🎵✨',
+    genre: moodMeta?.detectedMood ? `AI Mood • ${moodMeta.detectedMood}` : 'Universal Worldwide Collection',
+    energy: '98% High Energy',
+    colorTheme: moodMeta?.colorTheme || ['#06b6d4', '#0f172a'],
+    spotifySearchQuery: searchQuery,
+    playlistEmbedId: POPULAR_PLAYLIST_FALLBACKS.chill,
+    spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(searchQuery)}`,
+    tracks: deduplicateTracks(enrichedTracks)
+  };
+}
+
+export async function getMoreTracksPage(mood, existingTitles = [], page = 0, { fetchImpl = globalThis.fetch } = {}) {
+  const safePage = Math.max(0, Math.floor(Number(page) || 0));
+  const boundedExisting = Array.isArray(existingTitles)
+    ? existingTitles
+        .slice(0, MAX_EXISTING_TITLES)
+        .filter(t => typeof t === 'string')
+        .map(t => t.slice(0, MAX_TITLE_CHARS))
+    : [];
+  const normalizedExisting = new Set(boundedExisting.map(t => normalizeTitle(t)).filter(Boolean));
+  const detectedLang = detectLanguage(mood);
+  const rawMood = String(mood || '').trim() || 'popular music';
+
+  const queryBank = (detectedLang && LANGUAGE_DISCOVERY_QUERIES[detectedLang])
+    ? LANGUAGE_DISCOVERY_QUERIES[detectedLang]
+    : [rawMood, `${rawMood} hits`, `${rawMood} chill`, `${rawMood} mix`];
+
+  const totalQueries = queryBank.length;
+  if (safePage >= totalQueries) {
+    return {
+      tracks: [],
+      hasMore: false,
+      nextPage: safePage,
+      sourceExhausted: true,
+      totalQueries,
+      queryUsed: null
+    };
+  }
+
+  const queryUsed = queryBank[safePage];
+  const candidatePool = [];
+
+  if (safePage === 0 && detectedLang && SONG_DATABASE[detectedLang]) {
+    candidatePool.push(...SONG_DATABASE[detectedLang].filter(s => !isDuplicate(s.title, normalizedExisting)));
+  }
+
+  const primaryCountry = detectedLang === 'english' ? 'US' : 'IN';
+  const secondaryCountry = detectedLang === 'english' ? 'GB' : 'US';
+  const [itunesPrimaryRes, itunesSecondaryRes] = await Promise.allSettled([
+    searchLiveMusicCatalog(queryUsed, primaryCountry, 200, fetchImpl),
+    searchLiveMusicCatalog(queryUsed, secondaryCountry, 100, fetchImpl)
+  ]);
+
+  const primaryTracks = itunesPrimaryRes.status === 'fulfilled' ? itunesPrimaryRes.value : [];
+  const secondaryTracks = itunesSecondaryRes.status === 'fulfilled' ? itunesSecondaryRes.value : [];
+
+  for (const track of [...primaryTracks, ...secondaryTracks]) {
+    if (!track || !track.title) continue;
+    if (isDuplicate(track.title, normalizedExisting)) continue;
+    candidatePool.push(track);
+  }
+
+  const uniqueTracks = deduplicateTracks(enrichTracksFast(candidatePool, detectedLang || undefined));
+  const nextPage = safePage + 1;
+  const hasMore = nextPage < totalQueries;
+
+  return {
+    tracks: uniqueTracks.slice(0, 60),
+    hasMore,
+    nextPage,
+    sourceExhausted: !hasMore,
+    totalQueries,
+    queryUsed
+  };
+}
