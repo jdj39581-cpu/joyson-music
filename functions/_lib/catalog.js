@@ -474,35 +474,76 @@ export function enrichTracksFast(tracks, defaultLanguage = null) {
 }
 
 export function deduplicateTracks(trackList) {
-  const seen = new Set();
-  return (trackList || []).filter(t => {
-    if (!t || !t.title) return false;
-    const key = normalizeTitle(t.title);
-    if (!key || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  const byKey = new Map();
+  const orderedKeys = [];
+  for (const t of trackList || []) {
+    if (!t || !t.title) continue;
+    const normTitle = normalizeTitle(t.title);
+    if (!normTitle) continue;
+    const primaryArtist = extractArtistNames(t.artist || '')[0] || normalizeTitle(t.artist || '');
+    const tags = [...extractAudioVersionTags(t.title)].sort().join(',');
+    const key = `${normTitle}::${primaryArtist}::${tags}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, t);
+      orderedKeys.push(key);
+    } else if (!byKey.get(key).previewUrl && t.previewUrl) {
+      byKey.set(key, t);
+    }
+  }
+  return orderedKeys.map(k => byKey.get(k));
 }
+
+// Maintainable local mood-keyword expansion map (works without requiring Gemini API).
+// Expands short mood-only phrases into descriptive music search queries.
+export const MOOD_PHRASE_EXPANSIONS = Object.freeze({
+  'rainy evening': 'rainy evening acoustic lofi romantic songs',
+  'rainy night': 'rainy night chill acoustic romantic songs',
+  'rainy day': 'rainy monsoon romantic acoustic songs',
+  heartbreak: 'heartbreak sad soulful breakup songs',
+  'heartbroken': 'heartbreak sad soulful breakup songs',
+  breakup: 'breakup sad emotional ballad songs',
+  'sad mood': 'sad emotional soulful breakup songs',
+  'peaceful night': 'peaceful night calm acoustic chill songs',
+  'romantic mood': 'romantic love melodious acoustic hits',
+  'energetic workout': 'energetic workout gym pump hype hits',
+  'late night chill': 'late night chill lofi calm songs',
+  'morning coffee': 'morning coffee acoustic chill indie songs',
+  'long drive': 'long drive road trip chill pop songs',
+  'study focus': 'calm lofi instrumental study focus beats',
+  'party night': 'party dance club dj hits'
+});
 
 export async function detectMoodMetadata(rawInput, { geminiApiKey = null, fetchImpl = globalThis.fetch } = {}) {
   const text = String(rawInput || '').trim();
-  const lower = text.toLowerCase();
+  const lower = text.toLowerCase().replace(/\s+/g, ' ');
 
   const MOOD_RULES = [
-    { keys: ['heartbreak', 'broken', 'sad', 'lonely', 'cry', 'miss', 'breakup', 'pain'], detectedMood: 'Heartbreak & Melancholy', emoji: '💔', colorTheme: ['#3b82f6', '#1e1b4b'], searchQuery: 'sad soulful romantic songs' },
-    { keys: ['rain', 'monsoon', 'storm', 'cloudy'], detectedMood: 'Rainy Day Vibes', emoji: '🌧️', colorTheme: ['#06b6d4', '#0f172a'], searchQuery: 'rainy monsoon romantic acoustic songs' },
-    { keys: ['workout', 'gym', 'beast', 'run', 'fitness', 'pump', 'cardio'], detectedMood: 'High-Octane Workout', emoji: '🔥', colorTheme: ['#ef4444', '#7c2d12'], searchQuery: 'high energy workout gym hype songs' },
+    { keys: ['heartbreak', 'heartbroken', 'broken', 'sad', 'sadness', 'melancholy', 'tears', 'lonely', 'cry', 'miss', 'breakup', 'pain'], detectedMood: 'Heartbreak & Melancholy', emoji: '💔', colorTheme: ['#3b82f6', '#1e1b4b'], searchQuery: 'sad soulful romantic songs' },
+    { keys: ['rain', 'rainy', 'drizzle', 'monsoon', 'storm', 'cloudy', 'barish', 'baarish'], detectedMood: 'Rainy Day Vibes', emoji: '🌧️', colorTheme: ['#06b6d4', '#0f172a'], searchQuery: 'rainy monsoon romantic acoustic songs' },
+    { keys: ['workout', 'gym', 'beast', 'run', 'fitness', 'pump', 'cardio', 'energetic', 'energy', 'hype', 'power'], detectedMood: 'High-Octane Workout', emoji: '🔥', colorTheme: ['#ef4444', '#7c2d12'], searchQuery: 'high energy workout gym hype songs' },
     { keys: ['party', 'dance', 'club', 'dj', 'friday', 'wedding', 'mass'], detectedMood: 'Party & Dance Energy', emoji: '💃', colorTheme: ['#ec4899', '#3b0764'], searchQuery: 'party dance club dj hits' },
-    { keys: ['romantic', 'love', 'date', 'crush', 'cuddle', 'kiss', 'ishq'], detectedMood: 'Pure Romance', emoji: '❤️', colorTheme: ['#f43f5e', '#4c0519'], searchQuery: 'romantic love melodious hits' },
-    { keys: ['chill', 'lofi', 'relax', 'coffee', 'calm', 'sleep', 'peace', 'study', 'focus'], detectedMood: 'Chill & Deep Focus', emoji: '🌙', colorTheme: ['#22d3ee', '#0f172a'], searchQuery: 'chill lofi acoustic relax beats' },
+    { keys: ['romantic', 'romance', 'love', 'loving', 'sweetheart', 'date', 'crush', 'cuddle', 'kiss', 'ishq'], detectedMood: 'Pure Romance', emoji: '❤️', colorTheme: ['#f43f5e', '#4c0519'], searchQuery: 'romantic love melodious hits' },
+    { keys: ['chill', 'lofi', 'relax', 'coffee', 'calm', 'sleep', 'peace', 'peaceful', 'soothing', 'serene', 'unwind', 'cozy', 'study', 'focus'], detectedMood: 'Chill & Deep Focus', emoji: '🌙', colorTheme: ['#22d3ee', '#0f172a'], searchQuery: 'chill lofi acoustic relax beats' },
     { keys: ['drive', 'night', 'highway', 'midnight', 'car', 'synth'], detectedMood: 'Midnight Drive', emoji: '🚗', colorTheme: ['#06b6d4', '#1e293b'], searchQuery: 'night drive synthwave chill pop' },
     { keys: ['happy', 'sunny', 'morning', 'joy', 'feel good', 'celebrate'], detectedMood: 'Feel-Good Euphoria', emoji: '☀️', colorTheme: ['#22c55e', '#064e3b'], searchQuery: 'happy feel good upbeat pop hits' }
   ];
 
+  const exactExpansion = MOOD_PHRASE_EXPANSIONS[lower] || null;
   for (const rule of MOOD_RULES) {
     if (rule.keys.some(k => hasWholeWord(lower, k))) {
-      return { ...rule, searchQuery: text.split(/\s+/).length >= 3 ? `${rule.searchQuery} ${text}` : text };
+      const expandedQuery = exactExpansion
+        || (text.split(/\s+/).length >= 3 ? `${rule.searchQuery} ${text}` : rule.searchQuery);
+      return { ...rule, searchQuery: expandedQuery };
     }
+  }
+  if (exactExpansion) {
+    return {
+      detectedMood: `${text.charAt(0).toUpperCase() + text.slice(1)} Mix`,
+      emoji: '🎵',
+      colorTheme: ['#06b6d4', '#0f172a'],
+      searchQuery: exactExpansion,
+      vibeDescription: null
+    };
   }
 
   // Optional direct Gemini REST call (no SDK, never logs key or fails mood generation)
@@ -673,14 +714,28 @@ export async function analyzeMoodAndRecommend(
   if (baseTracks.length === 0 && searchQuery !== mood) {
     baseTracks = await searchUniversalMusicCatalog(mood, 40, { fetchImpl, onDiagnostic: collectDiag });
   }
-  if (typeof onDiagnostic === 'function' && diagnostics.length > 0) {
-    onDiagnostic(mergeItunesDiagnostics(diagnostics));
+  const mergedDiag = diagnostics.length > 0 ? mergeItunesDiagnostics(diagnostics) : null;
+  if (typeof onDiagnostic === 'function' && mergedDiag) {
+    onDiagnostic(mergedDiag);
   }
+  const hadUpstreamError = Boolean(
+    mergedDiag &&
+    mergedDiag.errorCategory &&
+    mergedDiag.errorCategory !== 'ok' &&
+    mergedDiag.errorCategory !== 'empty'
+  );
 
   let usedFallback = false;
+  let tracksSource = 'catalog';
   if (baseTracks.length === 0) {
     usedFallback = true;
+    tracksSource = 'generic_fallback';
     baseTracks = SONG_DATABASE.hindi;
+  } else if (baseTracks.length < 5 && hadUpstreamError) {
+    // Preserve genuine local match(es) (e.g. "Blinding Lights" — The Weeknd) while signaling
+    // the browser to enrich the rest of the worldwide playlist via browser-direct iTunes.
+    usedFallback = true;
+    tracksSource = 'partial_local_fallback';
   }
 
   let sortedFinal;
@@ -707,7 +762,7 @@ export async function analyzeMoodAndRecommend(
     playlistEmbedId: POPULAR_PLAYLIST_FALLBACKS.chill,
     spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(searchQuery)}`,
     searchQuery,
-    tracksSource: usedFallback ? 'generic_fallback' : 'catalog',
+    tracksSource,
     usedFallback,
     tracks: deduplicateTracks(enrichedTracks)
   };

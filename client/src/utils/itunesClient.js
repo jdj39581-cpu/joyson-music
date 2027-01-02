@@ -675,23 +675,60 @@ export async function fetchMoreTracksWithFallback(
   return { ok: true, status: res.status, source: 'server_fallback', data: await res.json() };
 }
 
+export const LOCAL_MOOD_EXPANSIONS = Object.freeze({
+  'rainy evening': 'rainy evening acoustic lofi romantic songs',
+  'rainy night': 'rainy night chill acoustic romantic songs',
+  'rainy day': 'rainy monsoon romantic acoustic songs',
+  heartbreak: 'heartbreak sad soulful breakup songs',
+  heartbroken: 'heartbreak sad soulful breakup songs',
+  breakup: 'breakup sad emotional ballad songs',
+  'sad mood': 'sad emotional soulful breakup songs',
+  'peaceful night': 'peaceful night calm acoustic chill songs',
+  'romantic mood': 'romantic love melodious acoustic hits',
+  'energetic workout': 'energetic workout gym pump hype hits',
+  'late night chill': 'late night chill lofi calm songs',
+  'morning coffee': 'morning coffee acoustic chill indie songs',
+  'long drive': 'long drive road trip chill pop songs',
+  'study focus': 'calm lofi instrumental study focus beats',
+  'party night': 'party dance club dj hits'
+});
+
+export function expandMoodQueryLocal(mood) {
+  const clean = String(mood || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return LOCAL_MOOD_EXPANSIONS[clean] || null;
+}
+
 /**
- * Enrich custom mood playlists when the server returned empty tracks OR fell back to the generic
- * SONG_DATABASE list after an upstream iTunes error (curated 8-language playlists are untouched).
- * Never treats unrelated generic fallback tracks as verified mood matches when browser iTunes succeeds.
+ * Enrich custom mood playlists when the server returned empty tracks, fell back to the generic
+ * SONG_DATABASE list after an upstream iTunes error, or returned only partial local matches
+ * (e.g. 1 song) while server iTunes was rate-limited. Curated 8-language playlists are untouched.
+ * - generic_fallback: replaces unrelated fallback tracks when browser-direct iTunes succeeds.
+ * - partial_local_fallback: merges verified local matches with browser-direct iTunes results.
  */
 export async function enrichCustomMoodIfEmpty(mood, playlistData, { fetchImpl = globalThis.fetch, signal = null } = {}) {
   if (!playlistData || detectLanguageClient(mood)) return playlistData;
   const isEmpty = !Array.isArray(playlistData.tracks) || playlistData.tracks.length === 0;
+  const isPartialLocal = playlistData.tracksSource === 'partial_local_fallback';
   const isGenericFallback =
-    playlistData.usedFallback === true || playlistData.tracksSource === 'generic_fallback';
-  if (!isEmpty && !isGenericFallback) return playlistData;
+    playlistData.tracksSource === 'generic_fallback' ||
+    (playlistData.usedFallback === true && !isPartialLocal);
+  if (!isEmpty && !isGenericFallback && !isPartialLocal) return playlistData;
 
   const searchTerms = [];
-  if (typeof playlistData.searchQuery === 'string' && playlistData.searchQuery.trim()) {
-    searchTerms.push(playlistData.searchQuery.trim());
-  }
   const cleanMood = String(mood || '').trim();
+  const serverQuery = typeof playlistData.searchQuery === 'string' ? playlistData.searchQuery.trim() : '';
+  const localExpanded = expandMoodQueryLocal(cleanMood);
+
+  // Prefer server-expanded query (e.g. Gemini or server mood map); otherwise use local mood expansion first.
+  if (serverQuery && serverQuery.toLowerCase() !== cleanMood.toLowerCase()) {
+    searchTerms.push(serverQuery);
+  }
+  if (localExpanded && !searchTerms.includes(localExpanded)) {
+    searchTerms.push(localExpanded);
+  }
+  if (serverQuery && !searchTerms.includes(serverQuery)) {
+    searchTerms.push(serverQuery);
+  }
   if (cleanMood && !searchTerms.includes(cleanMood)) {
     searchTerms.push(cleanMood);
   }
@@ -708,18 +745,32 @@ export async function enrichCustomMoodIfEmpty(mood, playlistData, { fetchImpl = 
 
     const byKey = new Map();
     const orderedKeys = [];
+    const upsertTrack = (candidate) => {
+      if (!candidate || !candidate.title) return;
+      const key = buildVersionAwareTrackKey(candidate.title, candidate.artist);
+      if (!key) return;
+      if (!byKey.has(key)) {
+        byKey.set(key, candidate);
+        orderedKeys.push(key);
+      } else if (!byKey.get(key).previewUrl && candidate.previewUrl) {
+        byKey.set(key, candidate);
+      }
+    };
+
+    const browserMapped = [];
     for (const r of [...inOut.results, ...usOut.results]) {
       const mapped = mapItunesTrack(r);
-      if (!mapped) continue;
-      const key = buildVersionAwareTrackKey(mapped.title, mapped.artist);
-      if (!key) continue;
-      if (!byKey.has(key)) {
-        byKey.set(key, mapped);
-        orderedKeys.push(key);
-      } else if (!byKey.get(key).previewUrl && mapped.previewUrl) {
-        byKey.set(key, mapped);
-      }
+      if (mapped) browserMapped.push(mapped);
     }
+
+    if (browserMapped.length === 0) continue;
+
+    // For partial local matches (e.g. 1 verified "Blinding Lights" track when server iTunes hit 429),
+    // keep the genuine local track(s) AND merge browser-direct results.
+    if (isPartialLocal && Array.isArray(playlistData.tracks)) {
+      for (const localTrack of playlistData.tracks) upsertTrack(localTrack);
+    }
+    for (const mapped of browserMapped) upsertTrack(mapped);
 
     const reqTags = extractAudioVersionTags(term);
     const enrichedTracks = orderedKeys
@@ -731,6 +782,7 @@ export async function enrichCustomMoodIfEmpty(mood, playlistData, { fetchImpl = 
     if (enrichedTracks.length > 0) {
       return {
         ...playlistData,
+        searchQuery: term,
         tracks: enrichedTracks,
         tracksSource: 'browser_itunes',
         usedFallback: false

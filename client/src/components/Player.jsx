@@ -1194,21 +1194,28 @@ export default function Player({
 
   // High-precision 80ms media-clock time sync across YouTube Engine and HTML5 Audio
   // Reads directly from the media engine clock so playback speed changes stay drift-free!
+  // Skips hidden tabs / My Music playback and throttles paused/buffering polls to 500ms.
   const lastReportedTimeRef = useRef(-1);
   const lastReportedDurationRef = useRef(-1);
+  const lastIdlePollRef = useRef(0);
   useEffect(() => {
     syncIntervalRef.current = setInterval(() => {
-      if (isDraggingScrubberRef.current) return;
+      if (document.hidden || isDraggingScrubberRef.current || mediaSessionOwnerRef.current === 'local') return;
 
       // 1. YouTube Official Embed Engine
       if (activeEngineRef.current === 'youtube' && ytPlayerRef.current && typeof ytPlayerRef.current.getPlayerState === 'function') {
         try {
           const state = ytPlayerRef.current.getPlayerState();
-          // Poll on PLAYING (1), and also sync native YouTube scrubber changes when PAUSED (2) or BUFFERING (3)
+          // Poll on PLAYING (1) at 80ms; throttle PAUSED (2) / BUFFERING (3) to 500ms unless a seek is pending
           if (state === 1 || state === 2 || state === 3) {
+            const pending = pendingSeekRef.current;
+            if (state !== 1 && !pending) {
+              const now = Date.now();
+              if (now - lastIdlePollRef.current < 500) return;
+              lastIdlePollRef.current = now;
+            }
             const time = ytPlayerRef.current.getCurrentTime();
             if (typeof time === 'number' && !isNaN(time)) {
-              const pending = pendingSeekRef.current;
               if (pending) {
                 if (Math.abs(time - pending.target) < 1.0 || Date.now() >= pending.expiresAt) {
                   pendingSeekRef.current = null;

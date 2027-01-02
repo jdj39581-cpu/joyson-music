@@ -794,7 +794,63 @@ test('Batch 2C #3: POST /api/playlist tags generic_fallback + diagnostic headers
     assert.equal(okData.usedFallback, false);
     assert.equal(okData.tracksSource, 'catalog');
     assert.ok(okData.tracks.some(t => t.title === 'Monsoon Melody'));
+
+    // 4. Phase 3A: Worldwide playlist ("Blinding Lights") with 1 local match + upstream HTTP 429 -> partial_local_fallback
+    global.fetch = async () => new Response('Too Many Requests', { status: 429 });
+    const partialRes = await playlist.onRequest({
+      request: new Request('https://joyson-music.pages.dev/api/playlist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mood: 'Blinding Lights' })
+      }),
+      env: {}
+    });
+    assert.equal(partialRes.status, 200);
+    assert.equal(partialRes.headers.get('x-aurabeat-upstream-status'), '429');
+    const partialData = await partialRes.json();
+    assert.equal(partialData.usedFallback, true);
+    assert.equal(partialData.tracksSource, 'partial_local_fallback');
+    assert.ok(partialData.tracks.some(t => t.title === 'Blinding Lights' && /weeknd/i.test(t.artist)));
   } finally {
     global.fetch = origFetch;
   }
+});
+
+test('Phase 3B/3C: Local mood-keyword expansion works without Gemini and server deduplicateTracks preserves different artists', async () => {
+  const catalog = await importEsm('functions/_lib/catalog.js');
+
+  const cases = [
+    ['rainy evening', 'Rainy Day Vibes', 'acoustic'],
+    ['heartbreak', 'Heartbreak & Melancholy', 'breakup'],
+    ['peaceful night', 'Chill & Deep Focus', 'calm'],
+    ['romantic mood', 'Pure Romance', 'romantic'],
+    ['energetic workout', 'High-Octane Workout', 'workout'],
+    ['sad mood', 'Heartbreak & Melancholy', 'sad']
+  ];
+  for (const [phrase, expectedMood, expectedKeyword] of cases) {
+    const meta = await catalog.detectMoodMetadata(phrase, { geminiApiKey: null });
+    assert.ok(meta, `Expected mood match for "${phrase}"`);
+    assert.equal(meta.detectedMood, expectedMood, `Wrong mood category for "${phrase}"`);
+    assert.ok(meta.searchQuery.toLowerCase().includes(expectedKeyword), `Expected expanded query for "${phrase}", got "${meta.searchQuery}"`);
+    assert.notEqual(meta.searchQuery.toLowerCase(), phrase, `Should expand "${phrase}" instead of echoing literal input`);
+  }
+
+  // Non-mood false-positive traps stay null
+  for (const trap of ['train', 'carnival', 'missing', 'arun']) {
+    assert.equal(await catalog.detectMoodMetadata(trap, { geminiApiKey: null }), null);
+  }
+
+  // Artist+version-aware server deduplicateTracks preserves Loi & The Weeknd, Adele & Lionel Richie, collapses same-artist dup
+  const deduped = catalog.deduplicateTracks([
+    { title: 'Blinding Lights', artist: 'Loi', previewUrl: 'https://a/loi.m4a' },
+    { title: 'Blinding Lights', artist: 'The Weeknd', previewUrl: null },
+    { title: 'Blinding Lights', artist: 'The Weeknd', previewUrl: 'https://a/weeknd.m4a' },
+    { title: 'Hello', artist: 'Adele', previewUrl: 'https://a/adele.m4a' },
+    { title: 'Hello', artist: 'Lionel Richie', previewUrl: 'https://a/lionel.m4a' }
+  ]);
+  assert.equal(deduped.length, 4);
+  assert.equal(deduped.find(t => t.artist === 'The Weeknd')?.previewUrl, 'https://a/weeknd.m4a');
+  assert.ok(deduped.some(t => t.artist === 'Loi'));
+  assert.ok(deduped.some(t => t.artist === 'Adele'));
+  assert.ok(deduped.some(t => t.artist === 'Lionel Richie'));
 });

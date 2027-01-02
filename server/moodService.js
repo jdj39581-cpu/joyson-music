@@ -13,7 +13,52 @@ if (apiKey) {
 
 // In-Memory Caches for Instant (<5ms) Response Times
 const audioCache = new Map();
+const MAX_AUDIO_CACHE_ENTRIES = 500;
+const AUDIO_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6h for resolved audio/artwork hits
+const AUDIO_CACHE_MISS_TTL_MS = 5 * 60 * 1000; // 5m for misses so transient errors self-heal
 const candidateVideoCache = new Map();
+
+function getCachedAudio(key, now = Date.now()) {
+  const entry = audioCache.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= now) {
+    audioCache.delete(key);
+    return undefined;
+  }
+  // Refresh LRU order
+  audioCache.delete(key);
+  audioCache.set(key, entry);
+  return entry.value;
+}
+
+function setCachedAudio(key, value, ttlMs = AUDIO_CACHE_TTL_MS, now = Date.now()) {
+  if (audioCache.has(key)) {
+    audioCache.delete(key);
+  } else if (audioCache.size >= MAX_AUDIO_CACHE_ENTRIES) {
+    // Evict expired entries first, then oldest LRU entry
+    for (const [k, v] of audioCache) {
+      if (v.expiresAt <= now) {
+        audioCache.delete(k);
+        if (audioCache.size < MAX_AUDIO_CACHE_ENTRIES) break;
+      }
+    }
+    if (audioCache.size >= MAX_AUDIO_CACHE_ENTRIES) {
+      const oldestKey = audioCache.keys().next().value;
+      if (oldestKey !== undefined) audioCache.delete(oldestKey);
+    }
+  }
+  audioCache.set(key, { value, expiresAt: now + ttlMs });
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasWholeWord(text, term) {
+  if (!text || !term) return false;
+  const pattern = new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegExp(term)}(?=$|[^\\p{L}\\p{N}])`, 'iu');
+  return pattern.test(text);
+}
 
 // Fallback official verified public Spotify playlist IDs
 const POPULAR_PLAYLIST_FALLBACKS = {
@@ -608,7 +653,7 @@ const SONG_DATABASE = {
       "streamCount": "75M Streams",
       "popularity": 100,
       "reason": "#1 All-time legendary Goan Konkani jazz dance anthem",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/27/98/95/27989528-98e9-51f7-e435-0c159d3e5124/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Maria Pitache",
@@ -616,7 +661,7 @@ const SONG_DATABASE = {
       "streamCount": "95M Streams",
       "popularity": 100,
       "reason": "Iconic energetic Goan pop-folk party dance",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music30/v4/01/f3/1f/01f31f90-136b-6712-ae29-598eb2b947c6/886444857415.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Ye Ye Katrina",
@@ -624,7 +669,7 @@ const SONG_DATABASE = {
       "streamCount": "65M Streams",
       "popularity": 99,
       "reason": "All-time famous Mangalorean Konkani baila hit",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/bf/25/89/bf258908-4171-aa30-4e38-fc3377759dc6/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Chonknna",
@@ -632,7 +677,7 @@ const SONG_DATABASE = {
       "streamCount": "45M Streams",
       "popularity": 98,
       "reason": "Festive wedding baila non-stop DJ dance groove",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/28/99/33/28993357-19aa-7711-236b-4e05b95874c2/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Ya Ya Mayaya",
@@ -688,7 +733,7 @@ const SONG_DATABASE = {
       "streamCount": "35M Streams",
       "popularity": 92,
       "reason": "Upbeat Mangalore Konkani baila rhythm",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/bf/25/89/bf258908-4171-aa30-4e38-fc3377759dc6/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Ami Goenkar",
@@ -696,7 +741,7 @@ const SONG_DATABASE = {
       "streamCount": "38M Streams",
       "popularity": 93,
       "reason": "Proud Goan heritage party anthem",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/e5/22/88/e5228800-4b51-9689-53e7-1335b3e64f89/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Pisso",
@@ -704,7 +749,7 @@ const SONG_DATABASE = {
       "streamCount": "36M Streams",
       "popularity": 92,
       "reason": "High energy soulful vocal track",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/27/98/95/27989528-98e9-51f7-e435-0c159d3e5124/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Yo Moga",
@@ -712,7 +757,7 @@ const SONG_DATABASE = {
       "streamCount": "32M Streams",
       "popularity": 90,
       "reason": "Modern acoustic Konkani indie pop",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/11/33/55/11335577-8899-aabb-ccdd-eeff00112233/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Sopon Mhojem",
@@ -736,7 +781,7 @@ const SONG_DATABASE = {
       "streamCount": "29M Streams",
       "popularity": 88,
       "reason": "Romantic coastal melody",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/99/88/77/99887766-5544-3322-1100-aabbccddeeff/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Sopon",
@@ -752,7 +797,7 @@ const SONG_DATABASE = {
       "streamCount": "25M Streams",
       "popularity": 86,
       "reason": "Soulful acoustic Konkani feel",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/27/98/95/27989528-98e9-51f7-e435-0c159d3e5124/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     },
     {
       "title": "Mogache Doulot",
@@ -760,7 +805,7 @@ const SONG_DATABASE = {
       "streamCount": "27M Streams",
       "popularity": 87,
       "reason": "Classic coastal Konkani melody",
-      "artworkUrl": "https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/aa/bb/cc/aabbccdd-eeff-0011-2233-445566778899/cover.jpg/600x600bb.jpg"
+      "artworkUrl": null
     }
   ],
   "telugu": [
@@ -1388,14 +1433,14 @@ const SONG_DATABASE = {
  */
 function detectLanguage(query = '') {
   const lower = query.toLowerCase();
-  if (lower.includes('kannada') || lower.includes('sandalwood')) return 'kannada';
-  if (lower.includes('konkani') || lower.includes('goa') || lower.includes('mangalore')) return 'konkani';
-  if (lower.includes('telugu') || lower.includes('tollywood')) return 'telugu';
-  if (lower.includes('malayalam') || lower.includes('mollywood') || lower.includes('kerala')) return 'malayalam';
-  if (lower.includes('tamil') || lower.includes('kollywood')) return 'tamil';
-  if (lower.includes('punjabi')) return 'punjabi';
-  if (lower.includes('hindi') || lower.includes('bollywood') || lower.includes('desi')) return 'hindi';
-  if (lower.includes('english') || lower.includes('pop') || lower.includes('western') || lower.includes('billboard')) return 'english';
+  if (hasWholeWord(lower, 'kannada') || hasWholeWord(lower, 'sandalwood')) return 'kannada';
+  if (hasWholeWord(lower, 'konkani') || hasWholeWord(lower, 'goa') || hasWholeWord(lower, 'mangalore')) return 'konkani';
+  if (hasWholeWord(lower, 'telugu') || hasWholeWord(lower, 'tollywood')) return 'telugu';
+  if (hasWholeWord(lower, 'malayalam') || hasWholeWord(lower, 'mollywood') || hasWholeWord(lower, 'kerala')) return 'malayalam';
+  if (hasWholeWord(lower, 'tamil') || hasWholeWord(lower, 'kollywood')) return 'tamil';
+  if (hasWholeWord(lower, 'punjabi')) return 'punjabi';
+  if (hasWholeWord(lower, 'hindi') || hasWholeWord(lower, 'bollywood') || hasWholeWord(lower, 'desi')) return 'hindi';
+  if (hasWholeWord(lower, 'english') || hasWholeWord(lower, 'pop') || hasWholeWord(lower, 'western') || hasWholeWord(lower, 'billboard')) return 'english';
   return null;
 }
 
@@ -1422,8 +1467,8 @@ async function searchLiveMusicCatalog(query, country = 'IN', limit = 40) {
         durationMs: durationMs > 0 ? durationMs : null,
         durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
         durationKnown: durationMs > 0,
-        streamCount: `${Math.floor(Math.random() * 300 + 150)}M Streams`,
-        popularity: Math.floor(Math.random() * 15 + 85),
+        streamCount: null,
+        popularity: null,
         reason: 'Trending from global catalog',
         artworkUrl: r.artworkUrl100 ? r.artworkUrl100.replace('100x100bb.jpg', '600x600bb.jpg') : null,
         previewUrl: r.previewUrl || null,
@@ -2326,8 +2371,9 @@ async function fetchTrackLyrics(title, artist = '', album = '', duration = null,
  */
 async function fetchRealTrackAudio(title, artist = '') {
   const cacheKey = `${title.toLowerCase()}::${artist.toLowerCase()}`;
-  if (audioCache.has(cacheKey)) {
-    return audioCache.get(cacheKey);
+  const cached = getCachedAudio(cacheKey);
+  if (cached !== undefined) {
+    return cached;
   }
 
   const primaryArtist = (artist || '').split(',')[0].split('&')[0].trim();
@@ -2367,7 +2413,7 @@ async function fetchRealTrackAudio(title, artist = '') {
           durationKnown: durationMs > 0,
           appleMusicUrl: match.trackViewUrl || null,
         };
-        audioCache.set(cacheKey, audioResult);
+        setCachedAudio(cacheKey, audioResult, AUDIO_CACHE_TTL_MS);
         return audioResult;
       }
     } catch (err) {}
@@ -2385,7 +2431,7 @@ async function fetchRealTrackAudio(title, artist = '') {
     durationKnown: false,
     appleMusicUrl: null,
   };
-  audioCache.set(cacheKey, defaultResult);
+  setCachedAudio(cacheKey, defaultResult, AUDIO_CACHE_MISS_TTL_MS);
   return defaultResult;
 }
 
@@ -2396,8 +2442,8 @@ function enrichTracksFast(tracks, defaultLanguage = null) {
   return (tracks || []).map((t, idx) => {
     const songTitle = t.title;
     const songArtist = t.artist;
-    const popScore = t.popularity || (100 - idx);
-    const streams = t.streamCount || `${(popScore * 3.5).toFixed(0)}M Streams`;
+    const popScore = typeof t.popularity === 'number' ? t.popularity : null;
+    const streams = t.streamCount || null;
     const ytQuery = encodeURIComponent(`${songTitle} ${songArtist} official song`);
     const hasKnownDuration = Boolean(
       t.durationKnown === true ||
@@ -2467,19 +2513,22 @@ async function detectMoodMetadata(rawInput) {
   ];
 
   for (const rule of MOOD_RULES) {
-    if (rule.keys.some(k => lower.includes(k))) {
+    if (rule.keys.some(k => hasWholeWord(lower, k))) {
       return { ...rule, searchQuery: text.split(/\s+/).length >= 3 ? `${rule.searchQuery} ${text}` : text };
     }
   }
 
   // Gemini AI interpretation for nuanced multi-word emotional expressions
   if (genAI && text.split(/\s+/).length >= 3) {
+    let timeoutId = null;
     try {
       const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
       const prompt = `Analyze the user's music mood/request: "${text}". Return ONLY valid JSON: {"detectedMood":"Short 2-3 word mood name","emoji":"1 emoji","searchQuery":"4-6 music search keywords matching the mood","vibeDescription":"1 sentence description"}`;
       const result = await Promise.race([
         model.generateContent(prompt),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2200))
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('timeout')), 2200);
+        })
       ]);
       const raw = result.response.text().trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
       const parsed = JSON.parse(raw);
@@ -2492,7 +2541,9 @@ async function detectMoodMetadata(rawInput) {
           vibeDescription: parsed.vibeDescription || null
         };
       }
-    } catch (e) {}
+    } catch (e) {} finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
   }
 
   return null;
@@ -2739,5 +2790,14 @@ module.exports = {
   searchLiveMusicCatalog,
   searchYouTubeMusicCatalog,
   searchUniversalMusicCatalog,
+  detectLanguage,
+  detectMoodMetadata,
+  enrichTracksFast,
+  getCachedAudio,
+  setCachedAudio,
+  audioCache,
+  MAX_AUDIO_CACHE_ENTRIES,
+  AUDIO_CACHE_TTL_MS,
+  AUDIO_CACHE_MISS_TTL_MS,
   SONG_DATABASE
 };

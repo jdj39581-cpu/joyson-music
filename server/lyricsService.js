@@ -232,12 +232,16 @@ function parseTimeTagToSec(minsStr, secsStr, fracStr, globalOffsetSec = 0) {
  * Parse genuine enhanced LRC word-level tags (<mm:ss.xx>) when present.
  * Returns null when no genuine word tags exist — NEVER fabricates or distributes timestamps!
  */
-function parseEnhancedWords(rawLineWithoutLineTags, globalOffsetSec = 0) {
+function parseEnhancedWords(rawLineWithoutLineTags, globalOffsetSec = 0, lineStartTimeSec = null) {
   const wordTagRegex = /<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>/g;
   const tagMatches = [...rawLineWithoutLineTags.matchAll(wordTagRegex)];
   if (tagMatches.length === 0) return null;
 
   const words = [];
+  const leadingText = rawLineWithoutLineTags.slice(0, tagMatches[0].index).trim();
+  if (leadingText && typeof lineStartTimeSec === 'number' && !Number.isNaN(lineStartTimeSec)) {
+    words.push({ time: lineStartTimeSec, text: leadingText });
+  }
   for (let i = 0; i < tagMatches.length; i++) {
     const m = tagMatches[i];
     const startIdx = m.index + m[0].length;
@@ -272,7 +276,6 @@ function parseLrc(lrcString) {
     if (matches.length === 0) continue;
 
     const withoutLineTags = rawLine.replace(timeTagRegex, '');
-    const genuineWords = parseEnhancedWords(withoutLineTags, globalOffsetSec);
     const textContent = withoutLineTags
       .replace(/<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/g, '')
       .replace(/\s+/g, ' ')
@@ -280,6 +283,7 @@ function parseLrc(lrcString) {
 
     for (const m of matches) {
       const timeSec = parseTimeTagToSec(m[1], m[2], m[3], globalOffsetSec);
+      const genuineWords = parseEnhancedWords(withoutLineTags, globalOffsetSec, timeSec);
       const entry = {
         time: timeSec,
         text: textContent,
@@ -538,7 +542,10 @@ async function fetchFromLrclib(title, artist, album = '', durationSec = null, ta
         params: { q: langQ },
         headers,
         timeout: 4000
-      }, 1).then(r => (Array.isArray(r.data) ? r.data : [])).catch(() => [])
+      }, 1).then(r => (Array.isArray(r.data) ? r.data : [])).catch(err => {
+        if (!err.response || err.response.status >= 500 || err.response.status === 429) hadNetworkError = true;
+        return [];
+      })
     );
   }
 

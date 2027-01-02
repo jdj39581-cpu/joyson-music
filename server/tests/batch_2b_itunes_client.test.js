@@ -773,3 +773,65 @@ test('Batch 2D #1: Artist-aware version deduplication preserves different artist
   assert.ok(homeOut.results.some(t => t.artist === 'Michael Bublé'));
   assert.ok(homeOut.results.some(t => t.artist === 'Daughtry'));
 });
+
+test('Phase 3A/3B: partial_local_fallback merges verified local track with browser iTunes and local mood expansion works', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  // 1. partial_local_fallback ("Blinding Lights" matched 1 local track while server hit 429)
+  const partialPayload = {
+    mood: 'Blinding Lights',
+    searchQuery: 'Blinding Lights',
+    tracksSource: 'partial_local_fallback',
+    usedFallback: true,
+    tracks: [{ title: 'Blinding Lights', artist: 'The Weeknd', previewUrl: null }]
+  };
+  const merged = await itunes.enrichCustomMoodIfEmpty('Blinding Lights', partialPayload, {
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Blinding Lights', artistName: 'Loi', trackTimeMillis: 147000, previewUrl: 'https://audio/loi.m4a' },
+            { trackName: 'Blinding Lights', artistName: 'The Weeknd', trackTimeMillis: 200000, previewUrl: 'https://audio/weeknd.m4a' },
+            { trackName: 'Blinding Lights (Remix)', artistName: 'The Weeknd & Rosalía', trackTimeMillis: 210000, previewUrl: 'https://audio/remix.m4a' }
+          ]
+        }),
+        { status: 200 }
+      )
+  });
+  assert.equal(merged.tracksSource, 'browser_itunes');
+  assert.equal(merged.usedFallback, false);
+  assert.equal(merged.tracks.length, 3);
+  assert.equal(merged.tracks.find(t => t.artist === 'The Weeknd')?.previewUrl, 'https://audio/weeknd.m4a');
+  assert.ok(merged.tracks.some(t => t.artist === 'Loi'));
+  assert.ok(merged.tracks.some(t => t.title === 'Blinding Lights (Remix)'));
+
+  // 2. If browser iTunes also returns 429, partial local verified track is gracefully preserved
+  itunes.clearItunesClientCache();
+  const preserved = await itunes.enrichCustomMoodIfEmpty('Blinding Lights', partialPayload, {
+    fetchImpl: async () => new Response('Too Many Requests', { status: 429 })
+  });
+  assert.equal(preserved, partialPayload);
+  assert.equal(preserved.tracks.length, 1);
+  assert.equal(preserved.tracks[0].artist, 'The Weeknd');
+
+  // 3. Local mood expansion when server returned raw mood phrase (e.g. legacy backend or unexpanded query)
+  itunes.clearItunesClientCache();
+  const seenTerms = [];
+  await itunes.enrichCustomMoodIfEmpty(
+    'peaceful night',
+    { mood: 'peaceful night', searchQuery: 'peaceful night', tracksSource: 'generic_fallback', usedFallback: true, tracks: [{ title: 'Kala Chashma' }] },
+    {
+      fetchImpl: async (url) => {
+        seenTerms.push(new URL(url).searchParams.get('term'));
+        return new Response(
+          JSON.stringify({ results: [{ trackName: 'Calm Night', artistName: 'Ambient Artist', trackTimeMillis: 190000, previewUrl: 'https://a/c.m4a' }] }),
+          { status: 200 }
+        );
+      }
+    }
+  );
+  assert.ok(seenTerms.some(t => t.includes('calm') && t.includes('acoustic')));
+  assert.equal(itunes.expandMoodQueryLocal('heartbreak'), 'heartbreak sad soulful breakup songs');
+  assert.equal(itunes.expandMoodQueryLocal('energetic workout'), 'energetic workout gym pump hype hits');
+});

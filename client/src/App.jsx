@@ -115,7 +115,9 @@ export default function App() {
   const [selectedLang, setSelectedLang] = useState(null);
   const [selectedSidebarId, setSelectedSidebarId] = useState("kannada");
   const [showMobileModal, setShowMobileModal] = useState(false);
-  const [mobileUrl, setMobileUrl] = useState("http://192.168.1.105:5173");
+  const [mobileUrl, setMobileUrl] = useState(() =>
+    typeof window !== "undefined" ? window.location.origin : ""
+  );
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [activeTab, setActiveTab] = useState("home"); // "home" | "search" | "library" | "local"
   const [mediaSessionOwner, setMediaSessionOwner] = useState("online"); // "online" | "local"
@@ -457,12 +459,19 @@ export default function App() {
   useEffect(() => {
     setHistory(loadMoodHistorySafe());
 
-    fetch("/api/network-info")
-      .then(res => res.json())
-      .then(data => {
-        if (data.mobileUrl) setMobileUrl(data.mobileUrl);
-      })
-      .catch(() => {});
+    const isLoopbackHost =
+      typeof window !== "undefined" &&
+      /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(window.location.hostname);
+    if (isLoopbackHost) {
+      fetch("/api/network-info")
+        .then(res => res.json())
+        .then(data => {
+          if (data?.mobileUrl && /^https?:\/\//i.test(data.mobileUrl)) {
+            setMobileUrl(data.mobileUrl);
+          }
+        })
+        .catch(() => {});
+    }
 
     // Initial default load
     handleMoodSubmit("Kannada", false);
@@ -700,7 +709,8 @@ export default function App() {
   };
 
   const handleCopyMobileUrl = () => {
-    navigator.clipboard.writeText(mobileUrl);
+    if (!mobileUrl) return;
+    navigator.clipboard?.writeText(mobileUrl)?.catch(() => {});
     setCopiedUrl(true);
     setTimeout(() => setCopiedUrl(false), 2000);
   };
@@ -1426,8 +1436,8 @@ export default function App() {
 
           {/* Main Scrollable Viewport */}
           <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden px-3 sm:px-6 lg:px-8 py-4 space-y-6 scrollbar-thin">
-            {/* Quick Language Switch Row for Mobile / Tablet */}
-            <div className="flex xl:hidden items-center gap-1.5 w-full max-w-full min-w-0 overflow-x-auto pb-1 scrollbar-none">
+            {/* Quick Language Switch Row for Mobile, Tablet & Standard Laptops (< 2xl) */}
+            <div className="flex 2xl:hidden items-center gap-1.5 xl:gap-2.5 w-full max-w-full min-w-0 overflow-x-auto pb-1 scrollbar-none">
               <span className="flex items-center gap-1 text-[#b3b3b3] font-bold text-xs px-1 flex-shrink-0">
                 <Globe2 className="w-3.5 h-3.5 text-[#1ed760]" />
                 <span>Languages:</span>
@@ -1436,7 +1446,7 @@ export default function App() {
                 <button
                   key={i}
                   onClick={() => handleLanguageSelect(l.label)}
-                  className={`px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1 flex-shrink-0 ${
+                  className={`px-2.5 py-1 xl:px-3 xl:py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition-all flex items-center gap-1 flex-shrink-0 ${
                     selectedLang === l.label
                       ? "bg-[#1ed760] text-black shadow-md shadow-[#1ed760]/20"
                       : "bg-[#242424] text-[#b3b3b3] hover:text-white hover:bg-[#2a2a2a]"
