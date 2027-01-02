@@ -585,7 +585,7 @@ export async function searchUniversalMusicCatalog(
 export async function analyzeMoodAndRecommend(
   mood,
   options = {},
-  { geminiApiKey = null, fetchImpl = globalThis.fetch } = {}
+  { geminiApiKey = null, fetchImpl = globalThis.fetch, onDiagnostic = null } = {}
 ) {
   const detectedLang = detectLanguage(mood);
 
@@ -658,18 +658,28 @@ export async function analyzeMoodAndRecommend(
       spotifySearchQuery: `${detectedLang} party songs`,
       playlistEmbedId: POPULAR_PLAYLIST_FALLBACKS[detectedLang] || POPULAR_PLAYLIST_FALLBACKS.party,
       spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(detectedLang + ' top party hits')}`,
+      tracksSource: 'curated_language',
+      usedFallback: false,
       tracks: deduplicateTracks(enrichedTracks)
     };
   }
 
   const moodMeta = await detectMoodMetadata(mood, { geminiApiKey, fetchImpl });
   const searchQuery = moodMeta?.searchQuery || mood;
-  let baseTracks = await searchUniversalMusicCatalog(searchQuery, 50, { fetchImpl });
+  const diagnostics = [];
+  const collectDiag = d => diagnostics.push(d);
+  let baseTracks = await searchUniversalMusicCatalog(searchQuery, 50, { fetchImpl, onDiagnostic: collectDiag });
 
   if (baseTracks.length === 0 && searchQuery !== mood) {
-    baseTracks = await searchUniversalMusicCatalog(mood, 40, { fetchImpl });
+    baseTracks = await searchUniversalMusicCatalog(mood, 40, { fetchImpl, onDiagnostic: collectDiag });
   }
+  if (typeof onDiagnostic === 'function' && diagnostics.length > 0) {
+    onDiagnostic(mergeItunesDiagnostics(diagnostics));
+  }
+
+  let usedFallback = false;
   if (baseTracks.length === 0) {
+    usedFallback = true;
     baseTracks = SONG_DATABASE.hindi;
   }
 
@@ -696,6 +706,9 @@ export async function analyzeMoodAndRecommend(
     spotifySearchQuery: searchQuery,
     playlistEmbedId: POPULAR_PLAYLIST_FALLBACKS.chill,
     spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(searchQuery)}`,
+    searchQuery,
+    tracksSource: usedFallback ? 'generic_fallback' : 'catalog',
+    usedFallback,
     tracks: deduplicateTracks(enrichedTracks)
   };
 }

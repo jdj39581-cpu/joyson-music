@@ -307,8 +307,33 @@ export async function fetchItunesJson(
   return run;
 }
 
+function buildVersionAwareTrackKey(title) {
+  const normTitle = normalizeItunesTitle(title);
+  if (!normTitle) return '';
+  const tags = [...extractAudioVersionTags(title)].sort().join(',');
+  return `${normTitle}::${tags}`;
+}
+
+function getVersionPreferenceRank(title, requestedTags) {
+  const candTags = extractAudioVersionTags(title);
+  if (requestedTags.size === 0) {
+    // Ordinary search: prefer clean original studio cut over remix/live/acoustic/etc.
+    return candTags.size === 0 ? 0 : 1;
+  }
+  // Explicit version search (e.g. "Blinding Lights remix"): prefer exact requested version first
+  const exactMatch =
+    candTags.size === requestedTags.size &&
+    [...requestedTags].every(t => candTags.has(t));
+  if (exactMatch) return 0;
+  const coversRequested = [...requestedTags].every(t => candTags.has(t));
+  if (coversRequested) return 1;
+  return candTags.size === 0 ? 2 : 3;
+}
+
 /**
- * Browser-direct search (IN + US parallel) with graceful /api/search fallback.
+ * Browser-direct search (IN + US parallel) with version-aware deduplication
+ * (keeps studio + legitimate alternate cuts separate, prefers studio for ordinary searches
+ * and explicit version when requested) and graceful /api/search fallback.
  */
 export async function searchItunesWithFallback(
   query,
@@ -327,16 +352,30 @@ export async function searchItunesWithFallback(
 
   if (signal?.aborted) return { results: [], source: 'aborted' };
 
-  const seen = new Set();
-  const merged = [];
+  const byKey = new Map();
+  const orderedKeys = [];
   for (const r of [...inOut.results, ...usOut.results]) {
     const mapped = mapItunesTrack(r);
     if (!mapped) continue;
-    const key = normalizeItunesTitle(mapped.title);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    merged.push(mapped);
+    const key = buildVersionAwareTrackKey(mapped.title);
+    if (!key) continue;
+    if (!byKey.has(key)) {
+      byKey.set(key, mapped);
+      orderedKeys.push(key);
+    } else {
+      // Same title + same version tags: keep whichever release carries a playable previewUrl
+      const existing = byKey.get(key);
+      if (!existing.previewUrl && mapped.previewUrl) {
+        byKey.set(key, mapped);
+      }
+    }
   }
+
+  const requestedTags = extractAudioVersionTags(cleanQuery);
+  const merged = orderedKeys
+    .map((key, idx) => ({ track: byKey.get(key), rank: getVersionPreferenceRank(byKey.get(key).title, requestedTags), idx }))
+    .sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx))
+    .map(entry => entry.track);
 
   if (merged.length > 0) {
     return { results: merged.slice(0, limit), source: 'browser_itunes' };
@@ -636,14 +675,68 @@ export async function fetchMoreTracksWithFallback(
 }
 
 /**
- * Enrich custom mood playlist ONLY if server returned empty tracks (curated languages untouched).
+ * Enrich custom mood playlists when the server returned empty tracks OR fell back to the generic
+ * SONG_DATABASE list after an upstream iTunes error (curated 8-language playlists are untouched).
+ * Never treats unrelated generic fallback tracks as verified mood matches when browser iTunes succeeds.
  */
 export async function enrichCustomMoodIfEmpty(mood, playlistData, { fetchImpl = globalThis.fetch, signal = null } = {}) {
   if (!playlistData || detectLanguageClient(mood)) return playlistData;
-  if (Array.isArray(playlistData.tracks) && playlistData.tracks.length > 0) return playlistData;
-  const fallback = await searchItunesWithFallback(mood, { limit: 35, signal, fetchImpl });
-  if (fallback.results.length > 0) {
-    return { ...playlistData, tracks: fallback.results };
+  const isEmpty = !Array.isArray(playlistData.tracks) || playlistData.tracks.length === 0;
+  const isGenericFallback =
+    playlistData.usedFallback === true || playlistData.tracksSource === 'generic_fallback';
+  if (!isEmpty && !isGenericFallback) return playlistData;
+
+  const searchTerms = [];
+  if (typeof playlistData.searchQuery === 'string' && playlistData.searchQuery.trim()) {
+    searchTerms.push(playlistData.searchQuery.trim());
   }
+  const cleanMood = String(mood || '').trim();
+  if (cleanMood && !searchTerms.includes(cleanMood)) {
+    searchTerms.push(cleanMood);
+  }
+
+  for (const term of searchTerms) {
+    if (signal?.aborted) return playlistData;
+    const inUrl = buildItunesSearchUrl(term, { country: 'IN', limit: 35 });
+    const usUrl = buildItunesSearchUrl(term, { country: 'US', limit: 25 });
+    const [inOut, usOut] = await Promise.all([
+      fetchItunesJson(inUrl, { timeoutMs: 3500, signal, fetchImpl }),
+      fetchItunesJson(usUrl, { timeoutMs: 3500, signal, fetchImpl })
+    ]);
+    if (signal?.aborted) return playlistData;
+
+    const byKey = new Map();
+    const orderedKeys = [];
+    for (const r of [...inOut.results, ...usOut.results]) {
+      const mapped = mapItunesTrack(r);
+      if (!mapped) continue;
+      const key = buildVersionAwareTrackKey(mapped.title);
+      if (!key) continue;
+      if (!byKey.has(key)) {
+        byKey.set(key, mapped);
+        orderedKeys.push(key);
+      } else if (!byKey.get(key).previewUrl && mapped.previewUrl) {
+        byKey.set(key, mapped);
+      }
+    }
+
+    const reqTags = extractAudioVersionTags(term);
+    const enrichedTracks = orderedKeys
+      .map((k, idx) => ({ track: byKey.get(k), rank: getVersionPreferenceRank(byKey.get(k).title, reqTags), idx }))
+      .sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx))
+      .map(entry => entry.track)
+      .slice(0, 35);
+
+    if (enrichedTracks.length > 0) {
+      return {
+        ...playlistData,
+        tracks: enrichedTracks,
+        tracksSource: 'browser_itunes',
+        usedFallback: false
+      };
+    }
+  }
+
+  // Graceful degradation: preserve existing tracks if browser-direct iTunes also fails or returns empty
   return playlistData;
 }

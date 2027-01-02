@@ -721,3 +721,80 @@ test('Batch 2A #11: Server track-audio fallback enforces strict matching & live-
   assert.equal(none.previewUrl, null);
   assert.equal(none.artworkUrl, null);
 });
+
+test('Batch 2C #3: POST /api/playlist tags generic_fallback + diagnostic headers on 429, catalog on 200, curated_language for languages', async () => {
+  const playlist = await importEsm('functions/api/playlist.js');
+  const origFetch = global.fetch;
+
+  try {
+    // 1. Curated language -> curated_language, usedFallback: false
+    const knRes = await playlist.onRequest({
+      request: new Request('https://joyson-music.pages.dev/api/playlist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mood: 'Kannada' })
+      }),
+      env: {}
+    });
+    assert.equal(knRes.status, 200);
+    const knData = await knRes.json();
+    assert.equal(knData.tracksSource, 'curated_language');
+    assert.equal(knData.usedFallback, false);
+
+    // 2. Custom mood "rainy evening" when upstream iTunes returns HTTP 429 -> generic_fallback + diagnostic headers
+    global.fetch = async () => new Response('Too Many Requests', { status: 429 });
+    const fallbackRes = await playlist.onRequest({
+      request: new Request('https://joyson-music.pages.dev/api/playlist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mood: 'rainy evening' })
+      }),
+      env: {}
+    });
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.headers.get('x-aurabeat-upstream'), 'itunes');
+    assert.equal(fallbackRes.headers.get('x-aurabeat-upstream-status'), '429');
+    assert.equal(fallbackRes.headers.get('x-aurabeat-upstream-result'), 'http_429');
+    const fbData = await fallbackRes.json();
+    assert.equal(fbData.usedFallback, true);
+    assert.equal(fbData.tracksSource, 'generic_fallback');
+    assert.ok(typeof fbData.searchQuery === 'string' && fbData.searchQuery.trim().length > 0);
+    assert.ok(Array.isArray(fbData.tracks) && fbData.tracks.length > 0);
+
+    // 3. Normal custom mood when upstream iTunes returns HTTP 200 with results -> catalog, usedFallback: false
+    global.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              trackName: 'Monsoon Melody',
+              artistName: 'Rain Artist',
+              collectionName: 'Rainy Nights',
+              trackTimeMillis: 210000,
+              artworkUrl100: 'https://example.com/rain/100x100bb.jpg',
+              previewUrl: 'https://example.com/rain.m4a',
+              trackViewUrl: 'https://music.apple.com/rain/1'
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    const okRes = await playlist.onRequest({
+      request: new Request('https://joyson-music.pages.dev/api/playlist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mood: 'rainy evening' })
+      }),
+      env: {}
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('x-aurabeat-upstream-status'), '200');
+    assert.equal(okRes.headers.get('x-aurabeat-upstream-result'), 'ok');
+    const okData = await okRes.json();
+    assert.equal(okData.usedFallback, false);
+    assert.equal(okData.tracksSource, 'catalog');
+    assert.ok(okData.tracks.some(t => t.title === 'Monsoon Melody'));
+  } finally {
+    global.fetch = origFetch;
+  }
+});

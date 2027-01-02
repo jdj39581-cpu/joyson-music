@@ -412,3 +412,221 @@ test('Batch 2B #7: Version-tag parity (acoustic, unplugged, slowed, reverb, sped
     assert.equal(bad, null, `Genuine live album "${album}" MUST be rejected for studio request`);
   }
 });
+
+test('Batch 2C #1: searchItunesWithFallback performs version-aware deduplication and studio/explicit ordering', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  // Ordinary search: Remix returned first, studio without preview second, studio with preview third, plus Live and Acoustic
+  const ordinaryOut = await itunes.searchItunesWithFallback('Blinding Lights', {
+    limit: 10,
+    fetchImpl: async (url) => {
+      if (String(url).includes('country=US')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                trackName: 'Blinding Lights',
+                artistName: 'The Weeknd',
+                collectionName: 'After Hours',
+                trackTimeMillis: 200000,
+                artworkUrl100: 'https://img/studio/100x100bb.jpg',
+                previewUrl: 'https://audio/studio.m4a'
+              },
+              {
+                trackName: 'Blinding Lights (Acoustic)',
+                artistName: 'The Weeknd',
+                collectionName: 'Sessions',
+                trackTimeMillis: 195000,
+                previewUrl: 'https://audio/acoustic.m4a'
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              trackName: 'Blinding Lights (Remix)',
+              artistName: 'The Weeknd & Rosalía',
+              collectionName: 'Remixes',
+              trackTimeMillis: 210000,
+              previewUrl: 'https://audio/remix.m4a'
+            },
+            {
+              trackName: 'Blinding Lights',
+              artistName: 'The Weeknd',
+              collectionName: 'After Hours (No Preview)',
+              trackTimeMillis: 200000,
+              previewUrl: null
+            },
+            {
+              trackName: 'Blinding Lights (Live)',
+              artistName: 'The Weeknd',
+              collectionName: 'Live at SoFi',
+              trackTimeMillis: 215000,
+              previewUrl: 'https://audio/live.m4a'
+            }
+          ]
+        }),
+        { status: 200 }
+      );
+    }
+  });
+
+  assert.equal(ordinaryOut.source, 'browser_itunes');
+  assert.equal(ordinaryOut.results.length, 4, 'Studio duplicate collapses while remix/live/acoustic stay distinct');
+  assert.equal(ordinaryOut.results[0].title, 'Blinding Lights', 'Original studio cut must rank first on ordinary search');
+  assert.equal(ordinaryOut.results[0].previewUrl, 'https://audio/studio.m4a', 'Same-version dedup must keep release with previewUrl');
+  const ordinaryTitles = ordinaryOut.results.map(t => t.title);
+  assert.ok(ordinaryTitles.includes('Blinding Lights (Remix)'), 'Remix must remain available');
+  assert.ok(ordinaryTitles.includes('Blinding Lights (Live)'), 'Live cut must remain available');
+  assert.ok(ordinaryTitles.includes('Blinding Lights (Acoustic)'), 'Acoustic cut must remain available');
+
+  // Explicit remix search: Remix ranks first while studio stays preserved
+  itunes.clearItunesClientCache();
+  const remixOut = await itunes.searchItunesWithFallback('Blinding Lights remix', {
+    limit: 10,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              trackName: 'Blinding Lights',
+              artistName: 'The Weeknd',
+              collectionName: 'After Hours',
+              trackTimeMillis: 200000,
+              previewUrl: 'https://audio/studio.m4a'
+            },
+            {
+              trackName: 'Blinding Lights (Remix)',
+              artistName: 'The Weeknd & Rosalía',
+              collectionName: 'Remixes',
+              trackTimeMillis: 210000,
+              previewUrl: 'https://audio/remix.m4a'
+            },
+            {
+              trackName: 'Blinding Lights (Live)',
+              artistName: 'The Weeknd',
+              collectionName: 'Live at SoFi',
+              trackTimeMillis: 215000,
+              previewUrl: 'https://audio/live.m4a'
+            }
+          ]
+        }),
+        { status: 200 }
+      )
+  });
+
+  assert.equal(remixOut.source, 'browser_itunes');
+  assert.equal(remixOut.results[0].title, 'Blinding Lights (Remix)', 'Explicit remix request must rank remix first');
+  assert.ok(remixOut.results.some(t => t.title === 'Blinding Lights'), 'Studio cut must still be preserved');
+  assert.ok(remixOut.results.some(t => t.title === 'Blinding Lights (Live)'), 'Live cut must stay distinct');
+});
+
+test('Batch 2C #2: enrichCustomMoodIfEmpty replaces generic fallback, handles empty, preserves normal, and degrades gracefully', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  const genericFallbackPayload = {
+    mood: 'rainy evening',
+    searchQuery: 'rainy monsoon romantic acoustic songs',
+    tracksSource: 'generic_fallback',
+    usedFallback: true,
+    tracks: [{ title: 'Kala Chashma', artist: 'Badshah' }]
+  };
+
+  // 1. Generic fallback after server 429 -> enriched by browser-direct iTunes using searchQuery
+  const seenUrls = [];
+  const enriched = await itunes.enrichCustomMoodIfEmpty('rainy evening', genericFallbackPayload, {
+    fetchImpl: async (url) => {
+      seenUrls.push(String(url));
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              trackName: 'Baarish (Remix)',
+              artistName: 'Ash King',
+              trackTimeMillis: 220000,
+              previewUrl: 'https://audio/baarish-remix.m4a'
+            },
+            {
+              trackName: 'Baarish',
+              artistName: 'Ash King',
+              trackTimeMillis: 215000,
+              previewUrl: 'https://audio/baarish.m4a'
+            },
+            {
+              trackName: 'Tip Tip Barsa Paani',
+              artistName: 'Udit Narayan',
+              trackTimeMillis: 250000,
+              previewUrl: 'https://audio/tiptip.m4a'
+            }
+          ]
+        }),
+        { status: 200 }
+      );
+    }
+  });
+  assert.ok(seenUrls.some(u => new URL(u).searchParams.get('term') === 'rainy monsoon romantic acoustic songs'));
+  assert.equal(enriched.tracksSource, 'browser_itunes');
+  assert.equal(enriched.usedFallback, false);
+  assert.ok(!enriched.tracks.some(t => t.title === 'Kala Chashma'), 'Unrelated generic fallback track must be replaced');
+  assert.equal(enriched.tracks[0].title, 'Baarish', 'Studio cut preferred over remix in mood enrichment');
+  assert.ok(enriched.tracks.some(t => t.title === 'Baarish (Remix)'), 'Alternate version preserved distinctly');
+
+  // 2. Graceful degradation when browser-direct iTunes also hits HTTP 429
+  itunes.clearItunesClientCache();
+  const degraded = await itunes.enrichCustomMoodIfEmpty('rainy evening', genericFallbackPayload, {
+    fetchImpl: async () => new Response('Too Many Requests', { status: 429 })
+  });
+  assert.equal(degraded, genericFallbackPayload);
+  assert.equal(degraded.usedFallback, true);
+  assert.equal(degraded.tracksSource, 'generic_fallback');
+  assert.equal(degraded.tracks[0].title, 'Kala Chashma');
+
+  // 3. Normal non-fallback custom mood result -> untouched with zero browser iTunes calls
+  itunes.clearItunesClientCache();
+  let calls = 0;
+  const normalPayload = {
+    mood: 'rainy evening',
+    searchQuery: 'rainy monsoon romantic acoustic songs',
+    tracksSource: 'catalog',
+    usedFallback: false,
+    tracks: [{ title: 'Real Mood Track', artist: 'Singer' }]
+  };
+  const untouched = await itunes.enrichCustomMoodIfEmpty('rainy evening', normalPayload, {
+    fetchImpl: async () => {
+      calls++;
+      return new Response('{}', { status: 200 });
+    }
+  });
+  assert.equal(calls, 0);
+  assert.equal(untouched, normalPayload);
+
+  // 4. Empty custom mood tracks -> enriched via browser-direct iTunes
+  itunes.clearItunesClientCache();
+  const emptyPayload = {
+    mood: 'rainy evening',
+    tracksSource: 'catalog',
+    usedFallback: false,
+    tracks: []
+  };
+  const filled = await itunes.enrichCustomMoodIfEmpty('rainy evening', emptyPayload, {
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Raindrops Keep Fallin', artistName: 'B.J. Thomas', trackTimeMillis: 180000, previewUrl: 'https://audio/rain.m4a' }
+          ]
+        }),
+        { status: 200 }
+      )
+  });
+  assert.equal(filled.tracksSource, 'browser_itunes');
+  assert.equal(filled.usedFallback, false);
+  assert.equal(filled.tracks.length, 1);
+  assert.equal(filled.tracks[0].title, 'Raindrops Keep Fallin');
+});
