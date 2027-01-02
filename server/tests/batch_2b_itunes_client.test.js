@@ -630,3 +630,146 @@ test('Batch 2C #2: enrichCustomMoodIfEmpty replaces generic fallback, handles em
   assert.equal(filled.tracks.length, 1);
   assert.equal(filled.tracks[0].title, 'Raindrops Keep Fallin');
 });
+
+test('Batch 2D #1: Artist-aware version deduplication preserves different artists while collapsing same-artist duplicates', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  // 1. Blinding Lights: Loi AND The Weeknd studio versions BOTH preserved; same-artist duplicate collapses; studio ranks before remix/live/acoustic
+  const blOut = await itunes.searchItunesWithFallback('Blinding Lights', {
+    limit: 10,
+    fetchImpl: async (url) => {
+      if (String(url).includes('country=US')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                trackName: 'Blinding Lights',
+                artistName: 'The Weeknd',
+                collectionName: 'After Hours',
+                trackTimeMillis: 200000,
+                previewUrl: 'https://audio/weeknd-studio.m4a'
+              },
+              {
+                trackName: 'Blinding Lights (Acoustic)',
+                artistName: 'The Weeknd',
+                collectionName: 'Sessions',
+                trackTimeMillis: 195000,
+                previewUrl: 'https://audio/weeknd-acoustic.m4a'
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              trackName: 'Blinding Lights (Remix)',
+              artistName: 'The Weeknd & Rosalía',
+              collectionName: 'Remixes',
+              trackTimeMillis: 210000,
+              previewUrl: 'https://audio/weeknd-remix.m4a'
+            },
+            {
+              trackName: 'Blinding Lights',
+              artistName: 'Loi',
+              collectionName: 'Blinding Lights - Single',
+              trackTimeMillis: 147000,
+              previewUrl: 'https://audio/loi-studio.m4a'
+            },
+            {
+              trackName: 'Blinding Lights',
+              artistName: 'The Weeknd',
+              collectionName: 'After Hours (No Preview)',
+              trackTimeMillis: 200000,
+              previewUrl: null
+            },
+            {
+              trackName: 'Blinding Lights (Live)',
+              artistName: 'The Weeknd',
+              collectionName: 'Live at SoFi',
+              trackTimeMillis: 215000,
+              previewUrl: 'https://audio/weeknd-live.m4a'
+            }
+          ]
+        }),
+        { status: 200 }
+      );
+    }
+  });
+
+  assert.equal(blOut.source, 'browser_itunes');
+  assert.equal(blOut.results.length, 5, 'Loi + Weeknd studio + Remix + Live + Acoustic all preserved; duplicate Weeknd studio collapsed');
+  assert.ok(blOut.results.some(t => t.title === 'Blinding Lights' && t.artist === 'Loi'), 'Loi studio cut preserved');
+  const weekndStudio = blOut.results.find(t => t.title === 'Blinding Lights' && t.artist === 'The Weeknd');
+  assert.ok(weekndStudio, 'The Weeknd studio cut preserved alongside Loi');
+  assert.equal(weekndStudio.previewUrl, 'https://audio/weeknd-studio.m4a', 'Same-artist duplicate keeps release with previewUrl');
+  // Ordinary search places both studio cuts ahead of remix/live/acoustic
+  assert.equal(blOut.results[0].title, 'Blinding Lights');
+  assert.equal(blOut.results[1].title, 'Blinding Lights');
+
+  // 2. Explicit remix search: remix still ranks first while both studio cuts remain preserved
+  itunes.clearItunesClientCache();
+  const blRemixOut = await itunes.searchItunesWithFallback('Blinding Lights remix', {
+    limit: 10,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Blinding Lights', artistName: 'Loi', trackTimeMillis: 147000, previewUrl: 'https://audio/loi.m4a' },
+            { trackName: 'Blinding Lights', artistName: 'The Weeknd', trackTimeMillis: 200000, previewUrl: 'https://audio/weeknd.m4a' },
+            { trackName: 'Blinding Lights (Remix)', artistName: 'The Weeknd & Rosalía', trackTimeMillis: 210000, previewUrl: 'https://audio/remix.m4a' }
+          ]
+        }),
+        { status: 200 }
+      )
+  });
+  assert.equal(blRemixOut.results[0].title, 'Blinding Lights (Remix)');
+  assert.ok(blRemixOut.results.some(t => t.title === 'Blinding Lights' && t.artist === 'The Weeknd'));
+  assert.ok(blRemixOut.results.some(t => t.title === 'Blinding Lights' && t.artist === 'Loi'));
+
+  // 3. Hello: Adele and Lionel Richie studio cuts BOTH preserved
+  itunes.clearItunesClientCache();
+  const helloOut = await itunes.searchItunesWithFallback('Hello', {
+    limit: 10,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Hello', artistName: 'Adele', trackTimeMillis: 295000, previewUrl: 'https://audio/adele.m4a' },
+            { trackName: 'Hello', artistName: 'Lionel Richie', trackTimeMillis: 249000, previewUrl: 'https://audio/lionel.m4a' },
+            { trackName: 'Hello (Live)', artistName: 'Lionel Richie', trackTimeMillis: 278000, previewUrl: 'https://audio/lionel-live.m4a' }
+          ]
+        }),
+        { status: 200 }
+      )
+  });
+  assert.equal(helloOut.results.length, 3);
+  assert.ok(helloOut.results.some(t => t.title === 'Hello' && t.artist === 'Adele'));
+  assert.ok(helloOut.results.some(t => t.title === 'Hello' && t.artist === 'Lionel Richie'));
+  assert.ok(helloOut.results.some(t => t.title === 'Hello (Live)' && t.artist === 'Lionel Richie'));
+
+  // 4. Home: different artists remain distinct, while same primary artist + same version collapses
+  itunes.clearItunesClientCache();
+  const homeOut = await itunes.searchItunesWithFallback('Home', {
+    limit: 10,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Home', artistName: 'Phillip Phillips', trackTimeMillis: 210000, previewUrl: null },
+            { trackName: 'Home', artistName: 'Phillip Phillips', trackTimeMillis: 210000, previewUrl: 'https://audio/pp.m4a' },
+            { trackName: 'Home', artistName: 'Michael Bublé', trackTimeMillis: 225000, previewUrl: 'https://audio/mb.m4a' },
+            { trackName: 'Home', artistName: 'Daughtry', trackTimeMillis: 255000, previewUrl: 'https://audio/daughtry.m4a' }
+          ]
+        }),
+        { status: 200 }
+      )
+  });
+  assert.equal(homeOut.results.length, 3);
+  assert.equal(homeOut.results.find(t => t.artist === 'Phillip Phillips')?.previewUrl, 'https://audio/pp.m4a');
+  assert.ok(homeOut.results.some(t => t.artist === 'Michael Bublé'));
+  assert.ok(homeOut.results.some(t => t.artist === 'Daughtry'));
+});

@@ -307,11 +307,12 @@ export async function fetchItunesJson(
   return run;
 }
 
-function buildVersionAwareTrackKey(title) {
+function buildVersionAwareTrackKey(title, artist = '') {
   const normTitle = normalizeItunesTitle(title);
   if (!normTitle) return '';
+  const primaryArtist = extractArtistNames(artist)[0] || normalizeItunesTitle(artist);
   const tags = [...extractAudioVersionTags(title)].sort().join(',');
-  return `${normTitle}::${tags}`;
+  return `${normTitle}::${primaryArtist}::${tags}`;
 }
 
 function getVersionPreferenceRank(title, requestedTags) {
@@ -357,13 +358,13 @@ export async function searchItunesWithFallback(
   for (const r of [...inOut.results, ...usOut.results]) {
     const mapped = mapItunesTrack(r);
     if (!mapped) continue;
-    const key = buildVersionAwareTrackKey(mapped.title);
+    const key = buildVersionAwareTrackKey(mapped.title, mapped.artist);
     if (!key) continue;
     if (!byKey.has(key)) {
       byKey.set(key, mapped);
       orderedKeys.push(key);
     } else {
-      // Same title + same version tags: keep whichever release carries a playable previewUrl
+      // Same title + primary artist + version tags: keep whichever release carries a playable previewUrl
       const existing = byKey.get(key);
       if (!existing.previewUrl && mapped.previewUrl) {
         byKey.set(key, mapped);
@@ -710,7 +711,7 @@ export async function enrichCustomMoodIfEmpty(mood, playlistData, { fetchImpl = 
     for (const r of [...inOut.results, ...usOut.results]) {
       const mapped = mapItunesTrack(r);
       if (!mapped) continue;
-      const key = buildVersionAwareTrackKey(mapped.title);
+      const key = buildVersionAwareTrackKey(mapped.title, mapped.artist);
       if (!key) continue;
       if (!byKey.has(key)) {
         byKey.set(key, mapped);
