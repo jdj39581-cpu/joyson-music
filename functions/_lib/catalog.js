@@ -230,6 +230,96 @@ export async function searchLiveMusicCatalog(
   });
 }
 
+const AUDIO_VERSION_TAG_PATTERNS = [
+  ['remix', /\bremix\b|\bflip\b|\bbootleg\b|\bclub mix\b|\bdj mix\b/i],
+  ['cover', /\bcover\b|\btribute\b/i],
+  ['instrumental', /\binstrumental\b|\bkaraoke\b|\bminus one\b/i],
+  ['acoustic', /\bacoustic\b|\bunplugged\b/i],
+  ['slowed', /\bslowed\b|\breverb\b/i],
+  ['sped_up', /\bsped[\s-]?up\b|\bnightcore\b/i],
+  ['lofi', /\blo[\s-]?fi\b/i]
+];
+
+const LIVE_TRACK_RE = /\blive\b|\bin concert\b/i;
+const LIVE_ALBUM_RE = /\bin concert\b|\blive\s+(?:at|in|from|on|recording|session|sessions|version|album|acoustic|unplugged|concert|tour|edition|show|performance)\b|\blive\s+\d{4}\b|\(\s*live\b|\[\s*live\b|\blive\s*$/i;
+
+function extractAudioVersionTags(trackName, collectionName = '') {
+  const titleStr = String(trackName || '');
+  const albumStr = String(collectionName || '');
+  const combined = `${titleStr} ${albumStr}`;
+  const tags = new Set();
+  for (const [label, regex] of AUDIO_VERSION_TAG_PATTERNS) {
+    if (regex.test(combined)) tags.add(label);
+  }
+  if (LIVE_TRACK_RE.test(titleStr) || LIVE_ALBUM_RE.test(albumStr)) {
+    tags.add('live');
+  }
+  return tags;
+}
+
+function extractArtistNames(artistStr) {
+  return String(artistStr || '')
+    .split(/,|&|•|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\/|\bx\b/i)
+    .map(part => normalizeTitle(part))
+    .filter(tok => tok.length >= 2);
+}
+
+function hasArtistOverlap(reqArtist, candArtist) {
+  const reqTokens = extractArtistNames(reqArtist);
+  if (reqTokens.length === 0) return { matched: false, primaryMatched: false };
+  const candTokens = extractArtistNames(candArtist);
+  if (candTokens.length === 0) return { matched: false, primaryMatched: false };
+  const primaryReq = reqTokens[0];
+  const primaryCand = candTokens[0];
+  const primaryMatched = candTokens.some(ct => ct === primaryReq) || reqTokens.some(rt => rt === primaryCand);
+  const anyMatched = reqTokens.some(rt => candTokens.some(ct => rt === ct));
+  return { matched: anyMatched, primaryMatched };
+}
+
+export function selectStrictItunesAudioMatch(results, reqTitle, reqArtist = '') {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const normReqTitle = normalizeTitle(reqTitle);
+  if (!normReqTitle) return null;
+  const reqTags = extractAudioVersionTags(reqTitle);
+  const hasReqArtist = extractArtistNames(reqArtist).length > 0;
+
+  const scored = [];
+  for (const cand of results) {
+    if (!cand || typeof cand !== 'object' || !cand.trackName) continue;
+    const normCandTitle = normalizeTitle(cand.trackName);
+    if (!normCandTitle || normCandTitle !== normReqTitle) continue;
+
+    const candTags = extractAudioVersionTags(cand.trackName, cand.collectionName || '');
+    let versionOk = true;
+    for (const tag of candTags) {
+      if (!reqTags.has(tag)) { versionOk = false; break; }
+    }
+    if (!versionOk) continue;
+    for (const tag of reqTags) {
+      if (!candTags.has(tag)) { versionOk = false; break; }
+    }
+    if (!versionOk) continue;
+
+    let score = 100;
+    const overlap = hasArtistOverlap(reqArtist, cand.artistName || '');
+    if (hasReqArtist) {
+      if (!overlap.matched) continue;
+      score += overlap.primaryMatched ? 60 : 30;
+    }
+    const candPrimaryArtist = extractArtistNames(cand.artistName || '')[0] || '';
+    if (cand.previewUrl) score += 20;
+    scored.push({ cand, score, candPrimaryArtist });
+  }
+
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => b.score - a.score);
+  const topScore = scored[0].score;
+  const topCandidates = scored.filter(x => x.score === topScore);
+  const distinctArtists = new Set(topCandidates.map(x => x.candPrimaryArtist).filter(Boolean));
+  if (distinctArtists.size > 1) return null;
+  return topCandidates[0].cand;
+}
+
 export async function fetchRealTrackAudio(
   title,
   artist = '',
@@ -284,14 +374,14 @@ export async function fetchRealTrackAudio(
   for (const q of searchQueries) {
     if (!q || seenQ.has(q)) continue;
     seenQ.add(q);
-    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=2`;
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=5`;
     const out = await fetchItunesSearch(url, 1500, fetchImpl);
     diagnostics.push(out.diagnostic);
     if (!out.ok) {
       hadUpstreamError = true;
       continue;
     }
-    const match = out.results.find(r => r.previewUrl) || out.results[0];
+    const match = selectStrictItunesAudioMatch(out.results, cleanTitle, cleanArtist);
     if (match) {
       const durationMs = match.trackTimeMillis || 0;
       const audioResult = {

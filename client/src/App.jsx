@@ -6,6 +6,7 @@ import BrandLogo from "./components/BrandLogo.jsx";
 import StartupSplash from "./components/StartupSplash.jsx";
 import DiscoveryHome, { PlaylistSkeleton } from "./components/DiscoveryHome.jsx";
 import { publicApiFetch } from "./utils/apiClient.js";
+import { searchItunesWithFallback, enrichCustomMoodIfEmpty } from "./utils/itunesClient.js";
 import {
   loadLikedSongsSafe,
   loadMoodHistorySafe,
@@ -397,8 +398,7 @@ export default function App() {
 
     const timer = setTimeout(() => {
       Promise.all([
-        fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal })
-          .then(r => r.json())
+        searchItunesWithFallback(q, { signal: controller.signal })
           .catch(() => ({ results: [] })),
         fetch(`/api/spotify/search?q=${encodeURIComponent(q)}`, { credentials: "include", signal: controller.signal })
           .then(r => (r.ok ? r.json() : { tracks: [], artists: [], albums: [] }))
@@ -630,7 +630,9 @@ export default function App() {
 
       const data = await response.json();
       if (reqId !== playlistRequestIdRef.current || controller.signal.aborted) return;
-      setPlaylist(data);
+      const enriched = await enrichCustomMoodIfEmpty(mood, data, { signal: controller.signal });
+      if (reqId !== playlistRequestIdRef.current || controller.signal.aborted) return;
+      setPlaylist(enriched);
       if (shouldSaveHistory) {
         saveToHistory(mood);
       }

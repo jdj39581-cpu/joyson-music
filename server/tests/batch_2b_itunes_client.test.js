@@ -1,0 +1,414 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const ROOT = path.resolve(__dirname, '../..');
+
+async function loadClient() {
+  return import(pathToFileURL(path.join(ROOT, 'client/src/utils/itunesClient.js')).href);
+}
+
+test('Batch 2B #1: Uses official endpoint with credentials: omit and no API keys/secrets', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  const seen = [];
+  const mockFetch = async (url, opts) => {
+    seen.push({ url: String(url), opts });
+    return new Response(
+      JSON.stringify({
+        results: [
+          {
+            trackName: 'Sanam Re',
+            artistName: 'Mithoon & Arijit Singh',
+            collectionName: 'Sanam Re OST',
+            trackTimeMillis: 308599,
+            artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/x/100x100bb.jpg',
+            previewUrl: 'https://audio-ssl.itunes.apple.com/preview.m4a',
+            trackViewUrl: 'https://music.apple.com/in/album/1'
+          }
+        ]
+      }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Cache-Control': 'max-age=86400'
+        }
+      }
+    );
+  };
+
+  const out = await itunes.searchItunesWithFallback('Sanam Re', { fetchImpl: mockFetch });
+  assert.equal(out.source, 'browser_itunes');
+  assert.equal(out.results.length, 1);
+  assert.equal(out.results[0].artworkUrl, 'https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg');
+  assert.equal(out.results[0].previewUrl, 'https://audio-ssl.itunes.apple.com/preview.m4a');
+  assert.equal(out.results[0].streamCount, null);
+  assert.equal(out.results[0].popularity, null);
+  assert.equal(out.results[0].duration, '5:08');
+
+  for (const call of seen) {
+    assert.ok(call.url.startsWith('https://itunes.apple.com/search?'));
+    assert.equal(call.opts.credentials, 'omit');
+    assert.equal(call.opts.method, 'GET');
+    assert.equal(call.opts.headers, undefined, 'No custom headers so CORS preflight is avoided');
+  }
+});
+
+test('Batch 2B #2: In-memory deduplication & Cache-Control caching prevent duplicate requests', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  let fetchCalls = 0;
+  const mockFetch = async () => {
+    fetchCalls++;
+    await new Promise(r => setTimeout(r, 25));
+    return new Response(
+      JSON.stringify({
+        results: [{ trackName: 'Dedup Song', artistName: 'Artist', trackTimeMillis: 180000 }]
+      }),
+      { status: 200, headers: { 'Cache-Control': 'max-age=86400' } }
+    );
+  };
+
+  const url = itunes.buildItunesSearchUrl('Dedup Song', { country: 'IN', limit: 2 });
+  const [a, b] = await Promise.all([
+    itunes.fetchItunesJson(url, { fetchImpl: mockFetch }),
+    itunes.fetchItunesJson(url, { fetchImpl: mockFetch })
+  ]);
+  assert.equal(fetchCalls, 1, 'Simultaneous identical requests must deduplicate');
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+
+  const c = await itunes.fetchItunesJson(url, { fetchImpl: mockFetch });
+  assert.equal(fetchCalls, 1, 'Cached response must avoid network call');
+  assert.equal(c.fromCache, true);
+});
+
+test('Batch 2B #3: HTTP 429, 403, 503, timeout, network, and invalid JSON are never cached & fall back to server', async () => {
+  const itunes = await loadClient();
+
+  const failureCases = [
+    { name: '429', impl: async () => new Response('rate limit', { status: 429 }), category: 'http_429' },
+    { name: '403', impl: async () => new Response('forbidden', { status: 403 }), category: 'http_403' },
+    { name: '503', impl: async () => new Response('error', { status: 503 }), category: 'http_5xx' },
+    { name: 'timeout', impl: async () => { throw new DOMException('timeout', 'TimeoutError'); }, category: 'timeout' },
+    { name: 'network', impl: async () => { throw new TypeError('Failed to fetch'); }, category: 'network' },
+    { name: 'invalid JSON', impl: async () => new Response('<html>oops</html>', { status: 200 }), category: 'parse' }
+  ];
+
+  for (const fc of failureCases) {
+    itunes.clearItunesClientCache();
+    let count = 0;
+    const url = itunes.buildItunesSearchUrl(`Fail-${fc.name}`, { country: 'IN', limit: 2 });
+    const countingFetch = async (u, o) => { count++; return fc.impl(u, o); };
+
+    const first = await itunes.fetchItunesJson(url, { fetchImpl: countingFetch });
+    const second = await itunes.fetchItunesJson(url, { fetchImpl: countingFetch });
+    assert.equal(first.ok, false, `${fc.name}: ok must be false`);
+    assert.equal(first.errorCategory, fc.category, `${fc.name}: wrong category`);
+    assert.equal(count, 2, `${fc.name}: failures must NEVER be cached`);
+    assert.equal(second.fromCache, false);
+  }
+
+  // Graceful fallback to /api/search when browser-direct iTunes hits 429
+  itunes.clearItunesClientCache();
+  let calledServer = false;
+  const searchOut = await itunes.searchItunesWithFallback('FallbackSong', {
+    fetchImpl: async (url) => {
+      if (String(url).startsWith('https://itunes.apple.com/')) {
+        return new Response('Too Many Requests', { status: 429 });
+      }
+      if (String(url).startsWith('/api/search?')) {
+        calledServer = true;
+        return new Response(JSON.stringify({ results: [{ title: 'Server Fallback Track', artist: 'A' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      throw new Error('Unexpected URL: ' + url);
+    }
+  });
+  assert.equal(calledServer, true);
+  assert.equal(searchOut.source, 'server_fallback');
+  assert.equal(searchOut.results[0].title, 'Server Fallback Track');
+});
+
+test('Batch 2B #4: Audio/artwork resolution prefers previewUrl & falls back to /api/track-audio on 429', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  const audio = await itunes.resolveTrackAudioWithFallback('PreviewTest', 'Singer', {
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'PreviewTest', artistName: 'Singer', artworkUrl100: 'https://x/100x100bb.jpg', previewUrl: null },
+            { trackName: 'PreviewTest', artistName: 'Singer', artworkUrl100: 'https://y/100x100bb.jpg', previewUrl: 'https://audio/p.m4a', trackTimeMillis: 210000 }
+          ]
+        }),
+        { status: 200 }
+      )
+  });
+  assert.equal(audio.previewUrl, 'https://audio/p.m4a');
+  assert.equal(audio.artworkUrl, 'https://y/600x600bb.jpg');
+  assert.equal(audio.duration, '3:30');
+
+  itunes.clearItunesClientCache();
+  let hitFallback = false;
+  const fb = await itunes.resolveTrackAudioWithFallback('ServerAudio', 'Singer', {
+    fetchImpl: async (url) => {
+      if (String(url).startsWith('https://itunes.apple.com/')) {
+        return new Response('rate limit', { status: 429 });
+      }
+      if (String(url).startsWith('/api/track-audio?')) {
+        hitFallback = true;
+        return new Response(
+          JSON.stringify({ realTitle: 'ServerAudio', artworkUrl: 'https://srv/cover.jpg', previewUrl: 'https://srv/p.m4a' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error('Unexpected URL: ' + url);
+    }
+  });
+  assert.equal(hitFallback, true);
+  assert.equal(fb.previewUrl, 'https://srv/p.m4a');
+});
+
+test('Batch 2B #5: fetchMoreTracksWithFallback uses US/GB for English, deduplicates Unicode, and handles exhaustion', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  const seenUrls = [];
+  const res = await itunes.fetchMoreTracksWithFallback('English', ['Existing Track'], 1, {
+    fetchImpl: async (url) => {
+      seenUrls.push(String(url));
+      return new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Existing Track', artistName: 'A', trackTimeMillis: 180000 },
+            { trackName: 'New Global Hit', artistName: 'B', trackTimeMillis: 200000 }
+          ]
+        }),
+        { status: 200 }
+      );
+    }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.source, 'browser_itunes');
+  assert.ok(seenUrls.some(u => u.includes('country=US')));
+  assert.ok(seenUrls.some(u => u.includes('country=GB')));
+  assert.equal(res.data.tracks.length, 1);
+  assert.equal(res.data.tracks[0].title, 'New Global Hit');
+  assert.equal(res.data.nextPage, 2);
+  assert.equal(res.data.hasMore, true);
+
+  // Exhausted page makes zero calls
+  seenUrls.length = 0;
+  const exh = await itunes.fetchMoreTracksWithFallback('English', [], 99, {
+    fetchImpl: async (u) => { seenUrls.push(String(u)); return new Response('{}'); }
+  });
+  assert.equal(seenUrls.length, 0);
+  assert.equal(exh.data.hasMore, false);
+  assert.equal(exh.data.sourceExhausted, true);
+
+  // Curated languages untouched by enrichCustomMoodIfEmpty
+  const curated = { mood: 'Kannada', tracks: [] };
+  assert.equal(await itunes.enrichCustomMoodIfEmpty('Kannada', curated), curated);
+});
+
+test('Batch 2B #6: Strict track matching prevents wrong-song previews & artwork', async () => {
+  const itunes = await loadClient();
+  itunes.clearItunesClientCache();
+
+  // 1. Exact title & artist match (keeps original studio version with "(From ...)")
+  const studio = itunes.selectStrictItunesAudioMatch(
+    [
+      { trackName: 'Sanam Re (Remix)', artistName: 'Mithoon', collectionName: 'Remixes', previewUrl: 'https://audio/remix.m4a', artworkUrl100: 'https://img/remix/100x100bb.jpg' },
+      { trackName: 'Sanam Re (From "Sanam Re")', artistName: 'Mithoon & Arijit Singh', collectionName: 'Sanam Re OST', previewUrl: 'https://audio/orig.m4a', artworkUrl100: 'https://img/orig/100x100bb.jpg' }
+    ],
+    'Sanam Re',
+    'Mithoon'
+  );
+  assert.equal(studio?.previewUrl, 'https://audio/orig.m4a');
+
+  // 2. Different artist with identical title -> rejected
+  assert.equal(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Sanam Re', artistName: 'Completely Different Singer', previewUrl: 'https://audio/wrong.m4a' }],
+      'Sanam Re',
+      'Mithoon'
+    ),
+    null
+  );
+
+  // 3. Unrequested remix rejected
+  assert.equal(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Kesariya (Remix)', artistName: 'Arijit Singh', collectionName: 'Club Mix', previewUrl: 'https://audio/r.m4a' }],
+      'Kesariya',
+      'Arijit Singh'
+    ),
+    null
+  );
+
+  // 4. Unrequested live version rejected (in title OR album)
+  assert.equal(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Fix You', artistName: 'Coldplay', collectionName: 'Live 2012', previewUrl: 'https://audio/live.m4a' }],
+      'Fix You',
+      'Coldplay'
+    ),
+    null
+  );
+
+  // 5. Cover rejected
+  assert.equal(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Shape of You (Cover)', artistName: 'Ed Sheeran', previewUrl: 'https://audio/cov.m4a' }],
+      'Shape of You',
+      'Ed Sheeran'
+    ),
+    null
+  );
+
+  // 6. Karaoke / instrumental rejected
+  assert.equal(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Tum Hi Ho (Karaoke)', artistName: 'Arijit Singh', previewUrl: 'https://audio/k.m4a' }],
+      'Tum Hi Ho',
+      'Arijit Singh'
+    ),
+    null
+  );
+  assert.equal(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Tum Hi Ho', artistName: 'Arijit Singh', collectionName: 'Instrumental Hits', previewUrl: 'https://audio/inst.m4a' }],
+      'Tum Hi Ho',
+      'Arijit Singh'
+    ),
+    null
+  );
+
+  // 7. Explicitly requested remix accepted (and original excluded)
+  const reqRemix = itunes.selectStrictItunesAudioMatch(
+    [
+      { trackName: 'Kesariya', artistName: 'Arijit Singh', collectionName: 'Brahmastra', previewUrl: 'https://audio/orig.m4a' },
+      { trackName: 'Kesariya (Remix)', artistName: 'Arijit Singh', collectionName: 'Brahmastra Remixes', previewUrl: 'https://audio/remix.m4a' }
+    ],
+    'Kesariya (Remix)',
+    'Arijit Singh'
+  );
+  assert.equal(reqRemix?.previewUrl, 'https://audio/remix.m4a');
+
+  // 8. Ambiguous result (multiple distinct artists, no artist requested) -> rejected instead of guessing
+  assert.equal(
+    itunes.selectStrictItunesAudioMatch(
+      [
+        { trackName: 'Home', artistName: 'Artist One', previewUrl: 'https://audio/1.m4a' },
+        { trackName: 'Home', artistName: 'Artist Two', previewUrl: 'https://audio/2.m4a' }
+      ],
+      'Home',
+      ''
+    ),
+    null
+  );
+
+  // 9. Correct artwork and preview stay associated through resolveTrackAudioWithFallback (and wrong match does NOT hit server fallback)
+  let hitServer = false;
+  const resolved = await itunes.resolveTrackAudioWithFallback('Believer', 'Imagine Dragons', {
+    fetchImpl: async (url) => {
+      if (String(url).startsWith('/api/track-audio')) {
+        hitServer = true;
+        return new Response('{}', { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Believer', artistName: 'Cover Band', artworkUrl100: 'https://wrong/100x100bb.jpg', previewUrl: 'https://wrong/p.m4a' },
+            { trackName: 'Believer (Remix)', artistName: 'Imagine Dragons', artworkUrl100: 'https://remix/100x100bb.jpg', previewUrl: 'https://remix/p.m4a' },
+            { trackName: 'Believer', artistName: 'Imagine Dragons', collectionName: 'Evolve', artworkUrl100: 'https://real/100x100bb.jpg', previewUrl: 'https://real/p.m4a', trackTimeMillis: 204000 }
+          ]
+        }),
+        { status: 200 }
+      );
+    }
+  });
+  assert.equal(hitServer, false);
+  assert.equal(resolved.previewUrl, 'https://real/p.m4a');
+  assert.equal(resolved.artworkUrl, 'https://real/600x600bb.jpg');
+  assert.equal(resolved.album, 'Evolve');
+});
+
+test('Batch 2B #7: Version-tag parity (acoustic, unplugged, slowed, reverb, sped-up, lo-fi) and live-album precision', async () => {
+  const itunes = await loadClient();
+
+  const rejectedAltCuts = [
+    ['Kesariya (Acoustic)', 'Arijit Singh', ''],
+    ['Tum Hi Ho (Unplugged)', 'Arijit Singh', ''],
+    ['Kesariya (Slowed + Reverb)', 'Arijit Singh', ''],
+    ['Kesariya (Slowed)', 'Arijit Singh', ''],
+    ['Kesariya (Reverb)', 'Arijit Singh', ''],
+    ['Kesariya (Sped Up)', 'Arijit Singh', ''],
+    ['Kesariya (Sped-Up)', 'Arijit Singh', ''],
+    ['Kesariya (Lo-Fi)', 'Arijit Singh', ''],
+    ['Kesariya (Lofi Mix)', 'Arijit Singh', '']
+  ];
+  for (const [candTitle, candArtist, candAlbum] of rejectedAltCuts) {
+    const reqTitle = candTitle.replace(/\s*\(.*?\)\s*/g, '').trim();
+    assert.equal(
+      itunes.selectStrictItunesAudioMatch(
+        [{ trackName: candTitle, artistName: candArtist, collectionName: candAlbum, previewUrl: 'https://a/x.m4a' }],
+        reqTitle,
+        candArtist
+      ),
+      null,
+      `Must reject unrequested alternate cut: ${candTitle}`
+    );
+  }
+
+  // Explicitly requested alternate cuts accepted
+  assert.ok(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Tum Hi Ho (Unplugged)', artistName: 'Arijit Singh', previewUrl: 'https://a/u.m4a' }],
+      'Tum Hi Ho (Unplugged)',
+      'Arijit Singh'
+    )
+  );
+  assert.ok(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Kesariya (Lo-Fi)', artistName: 'Arijit Singh', previewUrl: 'https://a/l.m4a' }],
+      'Kesariya (Lo-Fi)',
+      'Arijit Singh'
+    )
+  );
+  assert.ok(
+    itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Kesariya (Sped-Up)', artistName: 'Arijit Singh', previewUrl: 'https://a/s.m4a' }],
+      'Kesariya (Sped Up)',
+      'Arijit Singh'
+    )
+  );
+
+  // Ordinary album names containing "Live" MUST NOT be falsely rejected
+  for (const album of ['Live Your Life', 'Live Forever', 'To Live and Die']) {
+    const ok = itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Morning Sun', artistName: 'Pop Artist', collectionName: album, previewUrl: 'https://a/m.m4a' }],
+      'Morning Sun',
+      'Pop Artist'
+    );
+    assert.ok(ok, `Ordinary album "${album}" must NOT be falsely rejected as a live recording`);
+  }
+
+  // Genuine live-album descriptors MUST be rejected
+  for (const album of ['Live 2012', 'Live at Wembley', 'In Concert', 'World Tour (Live)', 'Greatest Hits Live']) {
+    const bad = itunes.selectStrictItunesAudioMatch(
+      [{ trackName: 'Fix You', artistName: 'Coldplay', collectionName: album, previewUrl: 'https://a/l.m4a' }],
+      'Fix You',
+      'Coldplay'
+    );
+    assert.equal(bad, null, `Genuine live album "${album}" MUST be rejected for studio request`);
+  }
+});

@@ -1,6 +1,7 @@
 // src/components/Player.jsx
 import React, { useState, useEffect, useRef, useMemo, useCallback, memo } from "react";
 import { loadLikedSongsSafe } from "../utils/userLibrary.js";
+import { resolveTrackAudioWithFallback, fetchMoreTracksWithFallback } from "../utils/itunesClient.js";
 import { 
   Play, 
   Pause, 
@@ -1855,11 +1856,10 @@ export default function Player({
     }
 
     // Auto-resolve 600x600 HD album artwork DP if missing (non-blocking, guarded by track match)
-    fetch(`/api/track-audio?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`)
-      .then(res => res.json())
+    resolveTrackAudioWithFallback(track.title, track.artist || "")
       .then(data => {
         if (playReqId !== activePlayRequestIdRef.current) return;
-        if (data.artworkUrl && (!track.artworkUrl || track.artworkUrl.includes('unsplash') || track.artworkUrl.includes('placeholder'))) {
+        if (data?.artworkUrl && (!track.artworkUrl || track.artworkUrl.includes('unsplash') || track.artworkUrl.includes('placeholder'))) {
           setCurrentTrack(prev => (trackMatchesRef(prev, track)) ? { ...prev, artworkUrl: data.artworkUrl } : prev);
           setTracks(prev => prev.map(t => (trackMatchesRef(t, track)) ? { ...t, artworkUrl: data.artworkUrl } : t));
         }
@@ -2084,12 +2084,9 @@ export default function Player({
     let audioUrl = track.previewUrl;
     if (!audioUrl) {
       try {
-        const res = await fetch(`/api/track-audio?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist || "")}`);
+        const data = await resolveTrackAudioWithFallback(track.title, track.artist || "");
         if (playReqId !== activePlayRequestIdRef.current) return;
-        if (res.ok) {
-          const data = await res.json();
-          audioUrl = data.previewUrl;
-        }
+        audioUrl = data?.previewUrl || null;
       } catch (e) {
         if (playReqId !== activePlayRequestIdRef.current) return;
       }
@@ -2306,25 +2303,28 @@ export default function Player({
 
     try {
       const existingTitles = tracks.map(t => t.title);
-      const res = await publicApiFetch("/api/more-tracks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mood: mood || vibeTitle, existingTitles, page: requestPage })
+      const outcome = await fetchMoreTracksWithFallback(mood || vibeTitle, existingTitles, requestPage, {
+        serverFallback: (payload) =>
+          publicApiFetch("/api/more-tracks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          })
       });
 
       if (requestEpoch !== playlistEpochRef.current) return;
 
-      if (!res.ok) {
+      if (!outcome.ok) {
         moreTracksCooldownUntilRef.current = Date.now() + 4000;
         setMoreTracksError(
-          res.status === 429
+          outcome.status === 429
             ? "Too many requests right now. Please wait a moment and retry."
             : "Could not load more tracks right now."
         );
         return;
       }
 
-      const data = await res.json();
+      const data = outcome.data || {};
       if (requestEpoch !== playlistEpochRef.current) return;
 
       const incomingTracks = Array.isArray(data.tracks) ? data.tracks : [];

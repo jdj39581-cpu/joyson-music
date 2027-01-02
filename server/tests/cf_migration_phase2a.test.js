@@ -312,6 +312,8 @@ test('Batch 2A #6: GET/HEAD /api/track-audio validates title and uses caches.def
       JSON.stringify({
         results: [
           {
+            trackName: 'CachedSong',
+            artistName: 'Artist',
             collectionName: 'Hit Album',
             artworkUrl100: 'https://example.com/100x100bb.jpg',
             previewUrl: 'https://example.com/audio.m4a',
@@ -548,8 +550,8 @@ test('Batch 2A #10: iTunes diagnostics, User-Agent, and cache-poisoning protecti
           JSON.stringify({
             results: [
               {
-                trackName: 'Ok Song',
-                artistName: 'Ok Artist',
+                trackName: 'DiagTrack',
+                artistName: 'DiagArtist',
                 collectionName: 'Ok Album',
                 trackTimeMillis: 180000,
                 artworkUrl100: 'https://example.com/100x100bb.jpg',
@@ -675,4 +677,47 @@ test('Batch 2A #10: iTunes diagnostics, User-Agent, and cache-poisoning protecti
   } finally {
     global.fetch = origFetch;
   }
+});
+
+test('Batch 2A #11: Server track-audio fallback enforces strict matching & live-album precision', async () => {
+  const catalog = await importEsm('functions/_lib/catalog.js');
+  const cache = createMemoryEdgeCache();
+
+  const audio = await catalog.fetchRealTrackAudio('Fix You', 'Coldplay', {
+    cacheImpl: cache,
+    cacheOrigin: 'https://joyson-music.pages.dev',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Fix You', artistName: 'Cover Band', collectionName: 'Tribute', previewUrl: 'https://wrong/cov.m4a', artworkUrl100: 'https://wrong/100x100bb.jpg' },
+            { trackName: 'Fix You (Acoustic)', artistName: 'Coldplay', collectionName: 'Sessions', previewUrl: 'https://wrong/ac.m4a', artworkUrl100: 'https://wrong/100x100bb.jpg' },
+            { trackName: 'Fix You', artistName: 'Coldplay', collectionName: 'Live 2012', previewUrl: 'https://wrong/live.m4a', artworkUrl100: 'https://wrong/100x100bb.jpg' },
+            { trackName: 'Fix You', artistName: 'Coldplay', collectionName: 'Live Your Life', previewUrl: 'https://good/orig.m4a', artworkUrl100: 'https://good/100x100bb.jpg', trackTimeMillis: 295000 }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+  });
+
+  assert.equal(audio.previewUrl, 'https://good/orig.m4a');
+  assert.equal(audio.artworkUrl, 'https://good/600x600bb.jpg');
+  assert.equal(audio.album, 'Live Your Life');
+
+  // Unrelated artist only -> returns honest null fields (never wrong artist preview!)
+  const none = await catalog.fetchRealTrackAudio('Sanam Re', 'Mithoon', {
+    cacheImpl: createMemoryEdgeCache(),
+    cacheOrigin: 'https://joyson-music.pages.dev',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            { trackName: 'Sanam Re', artistName: 'Totally Wrong Artist', previewUrl: 'https://wrong/p.m4a', artworkUrl100: 'https://wrong/100x100bb.jpg' }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+  });
+  assert.equal(none.previewUrl, null);
+  assert.equal(none.artworkUrl, null);
 });
