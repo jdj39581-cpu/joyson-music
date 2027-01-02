@@ -138,7 +138,6 @@ test('Batch 2A #3: GET/HEAD /api/search validates methods, preserves honest null
     global.fetch = origFetch;
   }
 });
-
 test('Batch 2A #4: POST /api/playlist validates body, isolates languages, uses word boundaries, handles optional Gemini REST', async () => {
   const playlist = await importEsm('functions/api/playlist.js');
   const catalog = await importEsm('functions/_lib/catalog.js');
@@ -291,7 +290,6 @@ test('Batch 2A #5: POST /api/more-tracks rotates query bank, uses US/GB for Engl
     global.fetch = origFetch;
   }
 });
-
 test('Batch 2A #6: GET/HEAD /api/track-audio validates title and uses caches.default with hit/miss TTLs', async () => {
   const trackAudio = await importEsm('functions/api/track-audio.js');
   const catalog = await importEsm('functions/_lib/catalog.js');
@@ -530,6 +528,150 @@ test('Batch 2A #8: Unmigrated routes still proxy to Render via functions/api/[[p
       'https://joyson-music.onrender.com/api/spotify/import',
       'https://joyson-music.onrender.com/api/candidate-videos?title=A&artist=B'
     ]);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+test('Batch 2A #10: iTunes diagnostics, User-Agent, and cache-poisoning protection across all 8 cases', async () => {
+  const catalog = await importEsm('functions/_lib/catalog.js');
+  const search = await importEsm('functions/api/search.js');
+  const moreTracks = await importEsm('functions/api/more-tracks.js');
+
+  const cases = [
+    {
+      name: 'HTTP 200 with results',
+      impl: async (_url, opts) => {
+        assert.equal(opts.headers.Accept, 'application/json');
+        assert.ok(String(opts.headers['User-Agent'] || '').includes('AuraBeatMusicPlayer'));
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                trackName: 'Ok Song',
+                artistName: 'Ok Artist',
+                collectionName: 'Ok Album',
+                trackTimeMillis: 180000,
+                artworkUrl100: 'https://example.com/100x100bb.jpg',
+                previewUrl: 'https://example.com/ok.m4a',
+                trackViewUrl: 'https://music.apple.com/ok'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }
+        );
+      },
+      expectStatus: 200,
+      expectResult: 'ok',
+      expectCached: true,
+      expectCacheControl: 'public, max-age=21600'
+    },
+    {
+      name: 'HTTP 200 empty results (genuine miss)',
+      impl: async () => new Response(JSON.stringify({ results: [] }), { status: 200 }),
+      expectStatus: 200,
+      expectResult: 'empty',
+      expectCached: true,
+      expectCacheControl: 'public, max-age=300'
+    },
+    {
+      name: 'HTTP 403 forbidden',
+      impl: async () => new Response('<html>Forbidden secret-body-token</html>', { status: 403 }),
+      expectStatus: 403,
+      expectResult: 'http_403',
+      expectCached: false
+    },
+    {
+      name: 'HTTP 429 rate limited',
+      impl: async () => new Response('Too Many Requests secret-body-token', { status: 429 }),
+      expectStatus: 429,
+      expectResult: 'http_429',
+      expectCached: false
+    },
+    {
+      name: 'HTTP 503 server error',
+      impl: async () => new Response('Upstream error secret-body-token', { status: 503 }),
+      expectStatus: 503,
+      expectResult: 'http_5xx',
+      expectCached: false
+    },
+    {
+      name: 'Timeout error',
+      impl: async () => {
+        throw new DOMException('Timed out', 'TimeoutError');
+      },
+      expectStatus: null,
+      expectResult: 'timeout',
+      expectCached: false
+    },
+    {
+      name: 'Network error',
+      impl: async () => {
+        throw new TypeError('fetch failed secret-body-token');
+      },
+      expectStatus: null,
+      expectResult: 'network',
+      expectCached: false
+    },
+    {
+      name: 'Invalid JSON payload',
+      impl: async () => new Response('<html>not json secret-body-token</html>', { status: 200 }),
+      expectStatus: 200,
+      expectResult: 'parse',
+      expectCached: false
+    }
+  ];
+
+  for (const tc of cases) {
+    const cache = createMemoryEdgeCache();
+    let diag = null;
+    await catalog.fetchRealTrackAudio('DiagTrack', 'DiagArtist', {
+      fetchImpl: tc.impl,
+      cacheImpl: cache,
+      cacheOrigin: 'https://joyson-music.pages.dev',
+      onDiagnostic: d => { diag = d; }
+    });
+
+    assert.equal(diag.upstreamStatus, tc.expectStatus, `${tc.name}: upstreamStatus mismatch`);
+    assert.equal(diag.errorCategory, tc.expectResult, `${tc.name}: errorCategory mismatch`);
+    assert.equal(typeof diag.elapsedMs, 'number', `${tc.name}: elapsedMs must be numeric`);
+    assert.equal(cache.store.size > 0, tc.expectCached, `${tc.name}: cache decision mismatch`);
+    if (tc.expectCacheControl) {
+      const stored = [...cache.store.values()][0];
+      assert.equal(stored.headers.get('cache-control'), tc.expectCacheControl, `${tc.name}: TTL mismatch`);
+    }
+
+    const hdrs = catalog.buildItunesDiagnosticHeaders(diag);
+    const joined = Object.values(hdrs).join(' ');
+    assert.ok(!joined.includes('secret-body-token'), `${tc.name}: raw body leaked into headers`);
+    assert.ok(!joined.includes('http://') && !joined.includes('https://'), `${tc.name}: URL leaked into headers`);
+    assert.equal(hdrs['X-AuraBeat-Upstream'], 'itunes');
+  }
+
+  // Verify route-level diagnostic headers on /api/search and /api/more-tracks
+  const origFetch = global.fetch;
+  global.fetch = async () => new Response('Forbidden', { status: 403 });
+  try {
+    const searchRes = await search.onRequest({
+      request: new Request('https://joyson-music.pages.dev/api/search?q=NonExistentZZZ')
+    });
+    assert.equal(searchRes.status, 200);
+    assert.equal(searchRes.headers.get('x-aurabeat-upstream'), 'itunes');
+    assert.equal(searchRes.headers.get('x-aurabeat-upstream-status'), '403');
+    assert.equal(searchRes.headers.get('x-aurabeat-upstream-result'), 'http_403');
+    assert.ok(searchRes.headers.get('x-aurabeat-upstream-ms') !== null);
+
+    const moreRes = await moreTracks.onRequest({
+      request: new Request('https://joyson-music.pages.dev/api/more-tracks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mood: 'English', page: 1 })
+      })
+    });
+    assert.equal(moreRes.status, 200);
+    assert.equal(moreRes.headers.get('x-aurabeat-upstream'), 'itunes');
+    assert.equal(moreRes.headers.get('x-aurabeat-upstream-status'), '403');
+    assert.equal(moreRes.headers.get('x-aurabeat-upstream-result'), 'http_403');
   } finally {
     global.fetch = origFetch;
   }

@@ -2,7 +2,7 @@
 // Native Cloudflare Pages Function for GET /api/track-audio (overrides [[path]].js proxy).
 
 import { jsonResponse, methodNotAllowed } from '../_lib/http.js';
-import { fetchRealTrackAudio } from '../_lib/catalog.js';
+import { fetchRealTrackAudio, buildItunesDiagnosticHeaders } from '../_lib/catalog.js';
 
 export async function onRequest(context) {
   const method = (context?.request?.method || 'GET').toUpperCase();
@@ -33,14 +33,22 @@ export async function onRequest(context) {
     return jsonResponse({ error: 'Title and artist must be 200 characters or fewer.' }, { status: 400, headers });
   }
 
+  let upstreamDiag = null;
   try {
     const waitUntil = typeof context?.waitUntil === 'function' ? p => context.waitUntil(p) : null;
     const audioData = await fetchRealTrackAudio(title, artist, {
       cacheOrigin: url.origin,
-      waitUntil
+      waitUntil,
+      onDiagnostic: d => { upstreamDiag = d; }
     });
-    return jsonResponse(audioData, { status: 200, headers });
+    return jsonResponse(
+      audioData,
+      { status: 200, headers: { ...headers, ...buildItunesDiagnosticHeaders(upstreamDiag) } }
+    );
   } catch {
-    return jsonResponse({ error: 'Could not fetch track audio' }, { status: 500, headers });
+    return jsonResponse(
+      { error: 'Could not fetch track audio' },
+      { status: 500, headers: { ...headers, ...buildItunesDiagnosticHeaders(upstreamDiag) } }
+    );
   }
 }

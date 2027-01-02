@@ -10,7 +10,122 @@ const AUDIO_CACHE_HIT_TTL_SEC = 6 * 60 * 60; // 6 hours
 const AUDIO_CACHE_MISS_TTL_SEC = 5 * 60; // 5 minutes
 const MAX_EXISTING_TITLES = 500;
 const MAX_TITLE_CHARS = 200;
+const ITUNES_USER_AGENT = 'AuraBeatMusicPlayer/2.0 (https://joyson-music.pages.dev)';
 const DEFAULT_FALLBACK_ARTWORK = 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=600&auto=format&fit=crop&q=80';
+
+function classifyHttpStatus(status) {
+  if (status === 403) return 'http_403';
+  if (status === 429) return 'http_429';
+  if (status >= 500) return 'http_5xx';
+  return 'http_other';
+}
+
+function classifyFetchError(err) {
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError') return 'timeout';
+  if (err?.name === 'SyntaxError') return 'parse';
+  return 'network';
+}
+
+function mergeItunesDiagnostics(list) {
+  const valid = (list || []).filter(Boolean);
+  if (valid.length === 0) return { upstreamStatus: null, errorCategory: 'none', elapsedMs: 0 };
+  const elapsedMs = valid.reduce((max, d) => Math.max(max, d.elapsedMs || 0), 0);
+  const okHit = valid.find(d => d.errorCategory === 'ok');
+  if (okHit) return { upstreamStatus: okHit.upstreamStatus, errorCategory: 'ok', elapsedMs };
+  const firstErr = valid.find(d => d.errorCategory && d.errorCategory !== 'empty');
+  if (firstErr) return { upstreamStatus: firstErr.upstreamStatus, errorCategory: firstErr.errorCategory, elapsedMs };
+  const emptyHit = valid.find(d => d.errorCategory === 'empty');
+  return { upstreamStatus: emptyHit?.upstreamStatus ?? 200, errorCategory: 'empty', elapsedMs };
+}
+
+export function buildItunesDiagnosticHeaders(diag) {
+  if (!diag || diag.errorCategory === 'none') return {};
+  return {
+    'X-AuraBeat-Upstream': 'itunes',
+    'X-AuraBeat-Upstream-Status': diag.upstreamStatus != null ? String(diag.upstreamStatus) : 'none',
+    'X-AuraBeat-Upstream-Result': String(diag.errorCategory || 'unknown'),
+    'X-AuraBeat-Upstream-Ms': String(Math.max(0, Math.round(diag.elapsedMs || 0)))
+  };
+}
+
+async function fetchItunesSearch(url, timeoutMs, fetchImpl = globalThis.fetch) {
+  const startedAt = Date.now();
+  let res;
+  try {
+    res = await fetchWithTimeout(
+      url,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': ITUNES_USER_AGENT
+        }
+      },
+      timeoutMs,
+      fetchImpl
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      results: [],
+      diagnostic: {
+        upstreamStatus: null,
+        errorCategory: classifyFetchError(err),
+        elapsedMs: Date.now() - startedAt
+      }
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      results: [],
+      diagnostic: {
+        upstreamStatus: res.status,
+        errorCategory: classifyHttpStatus(res.status),
+        elapsedMs: Date.now() - startedAt
+      }
+    };
+  }
+
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    return {
+      ok: false,
+      results: [],
+      diagnostic: {
+        upstreamStatus: res.status,
+        errorCategory: 'parse',
+        elapsedMs: Date.now() - startedAt
+      }
+    };
+  }
+
+  if (!data || !Array.isArray(data.results)) {
+    return {
+      ok: false,
+      results: [],
+      diagnostic: {
+        upstreamStatus: res.status,
+        errorCategory: 'parse',
+        elapsedMs: Date.now() - startedAt
+      }
+    };
+  }
+
+  const results = data.results;
+  return {
+    ok: true,
+    results,
+    diagnostic: {
+      upstreamStatus: res.status,
+      errorCategory: results.length > 0 ? 'ok' : 'empty',
+      elapsedMs: Date.now() - startedAt
+    }
+  };
+}
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -79,45 +194,46 @@ export function detectLanguage(query = '') {
   return null;
 }
 
-export async function searchLiveMusicCatalog(query, country = 'IN', limit = 40, fetchImpl = globalThis.fetch) {
-  try {
-    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=${encodeURIComponent(country)}&entity=song&limit=${limit}`;
-    const res = await fetchWithTimeout(url, { method: 'GET', headers: { Accept: 'application/json' } }, 3500, fetchImpl);
-    if (!res.ok) return [];
-    const data = await res.json();
-    const results = Array.isArray(data?.results) ? data.results : [];
+export async function searchLiveMusicCatalog(
+  query,
+  country = 'IN',
+  limit = 40,
+  fetchImpl = globalThis.fetch,
+  onDiagnostic = null
+) {
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=${encodeURIComponent(country)}&entity=song&limit=${limit}`;
+  const out = await fetchItunesSearch(url, 3500, fetchImpl);
+  if (typeof onDiagnostic === 'function') onDiagnostic(out.diagnostic);
+  if (!out.ok) return [];
 
-    return results.map(r => {
-      const durationMs = r.trackTimeMillis || 0;
-      return {
-        title: r.trackName,
-        artist: r.artistName,
-        album: r.collectionName || '',
-        duration: formatDurationMs(durationMs),
-        durationMs: durationMs > 0 ? durationMs : null,
-        durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
-        durationKnown: durationMs > 0,
-        streamCount: null,
-        popularity: null,
-        reason: 'Trending from global catalog',
-        artworkUrl: r.artworkUrl100 ? r.artworkUrl100.replace('100x100bb.jpg', '600x600bb.jpg') : null,
-        previewUrl: r.previewUrl || null,
-        spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(r.trackName + ' ' + r.artistName)}`,
-        youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(r.trackName + ' ' + r.artistName + ' official song')}`,
-        appleMusicUrl: r.trackViewUrl || null,
-        candidateVideoIds: [],
-        youtubeVideoId: null
-      };
-    });
-  } catch {
-    return [];
-  }
+  return out.results.map(r => {
+    const durationMs = r.trackTimeMillis || 0;
+    return {
+      title: r.trackName,
+      artist: r.artistName,
+      album: r.collectionName || '',
+      duration: formatDurationMs(durationMs),
+      durationMs: durationMs > 0 ? durationMs : null,
+      durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
+      durationKnown: durationMs > 0,
+      streamCount: null,
+      popularity: null,
+      reason: 'Trending from global catalog',
+      artworkUrl: r.artworkUrl100 ? r.artworkUrl100.replace('100x100bb.jpg', '600x600bb.jpg') : null,
+      previewUrl: r.previewUrl || null,
+      spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(r.trackName + ' ' + r.artistName)}`,
+      youtubeUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(r.trackName + ' ' + r.artistName + ' official song')}`,
+      appleMusicUrl: r.trackViewUrl || null,
+      candidateVideoIds: [],
+      youtubeVideoId: null
+    };
+  });
 }
 
 export async function fetchRealTrackAudio(
   title,
   artist = '',
-  { fetchImpl = globalThis.fetch, cacheImpl = null, cacheOrigin = null, waitUntil = null } = {}
+  { fetchImpl = globalThis.fetch, cacheImpl = null, cacheOrigin = null, waitUntil = null, onDiagnostic = null } = {}
 ) {
   const cleanTitle = String(title || '').trim();
   const cleanArtist = String(artist || '').trim();
@@ -132,6 +248,9 @@ export async function fetchRealTrackAudio(
     try {
       const hit = await edgeCache.match(cacheReq);
       if (hit) {
+        if (typeof onDiagnostic === 'function') {
+          onDiagnostic({ upstreamStatus: null, errorCategory: 'cache_hit', elapsedMs: 0 });
+        }
         return await hit.json();
       }
     } catch {}
@@ -159,34 +278,45 @@ export async function fetchRealTrackAudio(
     else await p;
   };
 
+  let hadUpstreamError = false;
+  const diagnostics = [];
+
   for (const q of searchQueries) {
     if (!q || seenQ.has(q)) continue;
     seenQ.add(q);
-    try {
-      const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=2`;
-      const res = await fetchWithTimeout(url, { method: 'GET', headers: { Accept: 'application/json' } }, 1500, fetchImpl);
-      if (!res.ok) continue;
-      const data = await res.json();
-      const results = Array.isArray(data?.results) ? data.results : [];
-      const match = results.find(r => r.previewUrl) || results[0];
-      if (match) {
-        const durationMs = match.trackTimeMillis || 0;
-        const audioResult = {
-          realTitle: cleanTitle,
-          realArtist: cleanArtist,
-          album: match.collectionName || '',
-          artworkUrl: match.artworkUrl100 ? match.artworkUrl100.replace('100x100bb.jpg', '600x600bb.jpg') : null,
-          previewUrl: match.previewUrl || null,
-          duration: formatDurationMs(durationMs),
-          durationMs: durationMs > 0 ? durationMs : null,
-          durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
-          durationKnown: durationMs > 0,
-          appleMusicUrl: match.trackViewUrl || null
-        };
-        await writeCache(audioResult, AUDIO_CACHE_HIT_TTL_SEC);
-        return audioResult;
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=2`;
+    const out = await fetchItunesSearch(url, 1500, fetchImpl);
+    diagnostics.push(out.diagnostic);
+    if (!out.ok) {
+      hadUpstreamError = true;
+      continue;
+    }
+    const match = out.results.find(r => r.previewUrl) || out.results[0];
+    if (match) {
+      const durationMs = match.trackTimeMillis || 0;
+      const audioResult = {
+        realTitle: cleanTitle,
+        realArtist: cleanArtist,
+        album: match.collectionName || '',
+        artworkUrl: match.artworkUrl100 ? match.artworkUrl100.replace('100x100bb.jpg', '600x600bb.jpg') : null,
+        previewUrl: match.previewUrl || null,
+        duration: formatDurationMs(durationMs),
+        durationMs: durationMs > 0 ? durationMs : null,
+        durationSeconds: durationMs > 0 ? Math.round(durationMs / 1000) : null,
+        durationKnown: durationMs > 0,
+        appleMusicUrl: match.trackViewUrl || null
+      };
+      if (typeof onDiagnostic === 'function') {
+        onDiagnostic(mergeItunesDiagnostics(diagnostics));
       }
-    } catch {}
+      await writeCache(audioResult, AUDIO_CACHE_HIT_TTL_SEC);
+      return audioResult;
+    }
+  }
+
+  const finalDiag = mergeItunesDiagnostics(diagnostics);
+  if (typeof onDiagnostic === 'function') {
+    onDiagnostic(finalDiag);
   }
 
   const defaultResult = {
@@ -201,7 +331,12 @@ export async function fetchRealTrackAudio(
     durationKnown: false,
     appleMusicUrl: null
   };
-  await writeCache(defaultResult, AUDIO_CACHE_MISS_TTL_SEC);
+
+  // Never cache upstream 403/429/5xx/timeout/network/parse failures as genuine misses.
+  // Preserve 300s caching strictly for genuine HTTP 200 empty iTunes responses.
+  if (!hadUpstreamError) {
+    await writeCache(defaultResult, AUDIO_CACHE_MISS_TTL_SEC);
+  }
   return defaultResult;
 }
 
@@ -320,7 +455,11 @@ export async function detectMoodMetadata(rawInput, { geminiApiKey = null, fetchI
   return null;
 }
 
-export async function searchUniversalMusicCatalog(query, limit = 40, { fetchImpl = globalThis.fetch } = {}) {
+export async function searchUniversalMusicCatalog(
+  query,
+  limit = 40,
+  { fetchImpl = globalThis.fetch, onDiagnostic = null } = {}
+) {
   const qLower = String(query || '').toLowerCase().trim();
   if (!qLower) return [];
 
@@ -336,10 +475,16 @@ export async function searchUniversalMusicCatalog(query, limit = 40, { fetchImpl
   }
 
   // Official iTunes IN + US parallel search (conserves YouTube Data API quota for playback!)
+  const diagnostics = [];
+  const collectDiag = d => diagnostics.push(d);
   const [itunesInRes, itunesUsRes] = await Promise.allSettled([
-    searchLiveMusicCatalog(query, 'IN', 35, fetchImpl),
-    searchLiveMusicCatalog(query, 'US', 25, fetchImpl)
+    searchLiveMusicCatalog(query, 'IN', 35, fetchImpl, collectDiag),
+    searchLiveMusicCatalog(query, 'US', 25, fetchImpl, collectDiag)
   ]);
+
+  if (typeof onDiagnostic === 'function') {
+    onDiagnostic(mergeItunesDiagnostics(diagnostics));
+  }
 
   const itunesIn = itunesInRes.status === 'fulfilled' ? itunesInRes.value : [];
   const itunesUs = itunesUsRes.status === 'fulfilled' ? itunesUsRes.value : [];
@@ -465,7 +610,12 @@ export async function analyzeMoodAndRecommend(
   };
 }
 
-export async function getMoreTracksPage(mood, existingTitles = [], page = 0, { fetchImpl = globalThis.fetch } = {}) {
+export async function getMoreTracksPage(
+  mood,
+  existingTitles = [],
+  page = 0,
+  { fetchImpl = globalThis.fetch, onDiagnostic = null } = {}
+) {
   const safePage = Math.max(0, Math.floor(Number(page) || 0));
   const boundedExisting = Array.isArray(existingTitles)
     ? existingTitles
@@ -502,10 +652,16 @@ export async function getMoreTracksPage(mood, existingTitles = [], page = 0, { f
 
   const primaryCountry = detectedLang === 'english' ? 'US' : 'IN';
   const secondaryCountry = detectedLang === 'english' ? 'GB' : 'US';
+  const diagnostics = [];
+  const collectDiag = d => diagnostics.push(d);
   const [itunesPrimaryRes, itunesSecondaryRes] = await Promise.allSettled([
-    searchLiveMusicCatalog(queryUsed, primaryCountry, 200, fetchImpl),
-    searchLiveMusicCatalog(queryUsed, secondaryCountry, 100, fetchImpl)
+    searchLiveMusicCatalog(queryUsed, primaryCountry, 200, fetchImpl, collectDiag),
+    searchLiveMusicCatalog(queryUsed, secondaryCountry, 100, fetchImpl, collectDiag)
   ]);
+
+  if (typeof onDiagnostic === 'function') {
+    onDiagnostic(mergeItunesDiagnostics(diagnostics));
+  }
 
   const primaryTracks = itunesPrimaryRes.status === 'fulfilled' ? itunesPrimaryRes.value : [];
   const secondaryTracks = itunesSecondaryRes.status === 'fulfilled' ? itunesSecondaryRes.value : [];

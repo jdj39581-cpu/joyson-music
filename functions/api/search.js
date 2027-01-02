@@ -2,7 +2,7 @@
 // Native Cloudflare Pages Function for GET /api/search (overrides [[path]].js proxy).
 
 import { jsonResponse, methodNotAllowed } from '../_lib/http.js';
-import { searchUniversalMusicCatalog } from '../_lib/catalog.js';
+import { searchUniversalMusicCatalog, buildItunesDiagnosticHeaders } from '../_lib/catalog.js';
 
 export async function onRequest(context) {
   const method = (context?.request?.method || 'GET').toUpperCase();
@@ -31,10 +31,19 @@ export async function onRequest(context) {
     return jsonResponse({ error: 'Search query must be 200 characters or fewer.' }, { status: 400, headers });
   }
 
+  let upstreamDiag = null;
   try {
-    const results = await searchUniversalMusicCatalog(q, 40);
-    return jsonResponse({ results }, { status: 200, headers });
+    const results = await searchUniversalMusicCatalog(q, 40, {
+      onDiagnostic: d => { upstreamDiag = d; }
+    });
+    return jsonResponse(
+      { results },
+      { status: 200, headers: { ...headers, ...buildItunesDiagnosticHeaders(upstreamDiag) } }
+    );
   } catch {
-    return jsonResponse({ error: 'Search failed' }, { status: 500, headers });
+    return jsonResponse(
+      { error: 'Search failed' },
+      { status: 500, headers: { ...headers, ...buildItunesDiagnosticHeaders(upstreamDiag) } }
+    );
   }
 }

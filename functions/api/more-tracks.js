@@ -2,7 +2,7 @@
 // Native Cloudflare Pages Function for POST /api/more-tracks (overrides [[path]].js proxy).
 
 import { jsonResponse, methodNotAllowed } from '../_lib/http.js';
-import { getMoreTracksPage } from '../_lib/catalog.js';
+import { getMoreTracksPage, buildItunesDiagnosticHeaders } from '../_lib/catalog.js';
 
 export async function onRequest(context) {
   const method = (context?.request?.method || 'GET').toUpperCase();
@@ -34,13 +34,16 @@ export async function onRequest(context) {
     return jsonResponse({ error: 'existingTitles cannot exceed 500 entries.' }, { status: 400, headers });
   }
 
+  let upstreamDiag = null;
   try {
     const existingTitles = Array.isArray(body?.existingTitles)
       ? body.existingTitles
           .filter(t => typeof t === 'string')
           .map(t => t.trim().slice(0, 200))
       : [];
-    const result = await getMoreTracksPage(trimmedMood, existingTitles, body?.page);
+    const result = await getMoreTracksPage(trimmedMood, existingTitles, body?.page, {
+      onDiagnostic: d => { upstreamDiag = d; }
+    });
     return jsonResponse(
       {
         tracks: result.tracks,
@@ -49,9 +52,12 @@ export async function onRequest(context) {
         sourceExhausted: result.sourceExhausted,
         totalQueries: result.totalQueries
       },
-      { status: 200, headers }
+      { status: 200, headers: { ...headers, ...buildItunesDiagnosticHeaders(upstreamDiag) } }
     );
   } catch {
-    return jsonResponse({ error: 'Failed to load more tracks' }, { status: 500, headers });
+    return jsonResponse(
+      { error: 'Failed to load more tracks' },
+      { status: 500, headers: { ...headers, ...buildItunesDiagnosticHeaders(upstreamDiag) } }
+    );
   }
 }
